@@ -8,6 +8,12 @@ A C++23 Boggle solver focused on fast word search on a standard 4×4 board. It l
 
 The solver combines an immutable compact trie with a search that extends all paths one cell at a time. It supports owned string results or reusable buffers of word views, and multiple worker threads can share one trie. Boards can be seeded for reproducible runs.
 
+## How it works
+
+The solver starts from adjacent cells that form a dictionary prefix. It extends paths one cell at a time, discarding moves to cells already used on that path and prefixes absent from the trie. It reports each word once, even when multiple paths spell it.
+
+For batches of random boards, each worker shuffles and solves boards with its own search buffers. All workers share the same read-only trie.
+
 ## Get started
 
 You need CMake 3.31.6 or newer and Clang with the required C++23 features; CI uses Clang 22. Windows builds also use the Visual Studio C++ toolchain and Ninja.
