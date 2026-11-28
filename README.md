@@ -20,6 +20,11 @@ You need CMake 3.31.6 or newer and Clang with the required C++23 features; CI us
 
 The application accepts a dictionary path, displays a solved board, and runs a single-thread and multithread throughput challenge.
 
+## Documentation
+
+- [Boggle Solver, Line by Line](<docs/Boggle Solver, Line by Line.pdf>)
+- [Solving Boggle in 293 nanoseconds](<docs/Solving Boggle in 293 nanoseconds.pdf>)
+
 ## Performance
 
 Recorded cumulative performance gains include:
