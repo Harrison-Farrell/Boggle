@@ -137,12 +137,14 @@ cmake --build --preset linux-release-build --target BoggleVisualiser
 
 The optional arguments are a dictionary file, a board seed, and a step to open at, for example `BoggleVisualiser_Release.exe resources/boggle_words_138735.txt 1 900`. Step with the arrow keys, jump between phases with Up and Down, go to the next word hit with W, and play or pause with Space.
 
+[Inside One Solve](<docs/Inside One Solve.pdf>) explains the tool in depth: how the trace is recorded and replayed, how the cache model works, every panel, and worked examples.
 
 ## Documentation
 
 - [Boggle Solver, Line by Line](<docs/Boggle Solver, Line by Line.pdf>)
 - [Solving Boggle in 293 nanoseconds](<docs/Solving Boggle in 293 nanoseconds.pdf>)
 - [Boggle by the Book](<docs/Boggle by the Book.pdf>)
+- [Inside One Solve](<docs/Inside One Solve.pdf>): an in-depth guide to the solver visualiser
 
 ### Attempted Design Optimizations
 
