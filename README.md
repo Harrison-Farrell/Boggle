@@ -108,6 +108,20 @@ Recorded cumulative performance gains include:
 
 These comparisons cover different stages and workloads: the million-board gains include multithreading, while the varied-board figures measure single-thread solving. They cannot be combined into one overall speed-up.
 
+### Round 11
+
+Each search path now stores its neighbor mask in the existing 64-bit state, removing a lookup during path filtering. Compact trie construction writes each word directly into its final buffer using the length and parent links already collected during traversal.
+
+Single-threaded Windows Release benchmarks used Clang 23.1.4 and an Intel Core i9-13900K. The varied-board benchmark cycled through 4,096 boards generated with seed `2024`, and the shuffle-and-solve benchmark shuffled before every solve using the same seed. The table shows the median paired reduction in wall time across four pairs with six repetitions per run and alternating run order.
+
+| Workload | 2,000-word list | 138,735-word list |
+|:---|---:|---:|
+| Varied-board solve, reused views | 6.4% | 3.6% |
+| Shuffle and solve, reused views | 11.6% | 8.2% |
+| Build compact trie from a loaded dictionary | 29.1% | 14.7% |
+
+The original fixed-board benchmark took 1.6% longer with the 2,000-word list. Both result APIs matched the baseline word sets and order across 8,192 board and dictionary combinations.
+
 ### Proposed optimization review
 
 Single-threaded Release benchmarks on Windows with Clang 23.1.4 and an Intel Core i9-13900K used both bundled word lists. The solve benchmark cycled through 4,096 boards generated with seed `2024`. The shuffle-and-solve benchmark used the same seed and shuffled before every solve. Each comparison alternated baseline and candidate run order over four pairs, with six repetitions per run. The table reports the median of the paired wall-time changes. A negative value means the candidate took less time.

@@ -70,12 +70,13 @@ constexpr std::array<uint32_t, BOARD_SIZE> NEIGHBOUR_MASKS = [] {
 }();
 
 // Precomputed upper 32 bits of a PackedPath for adding `cell`:
-//   bits 32..47 = cell index, bits 48..63 = (1U << cell).
+//   bits 32..47 = neighbour mask, bits 48..63 = (1U << cell).
 // Entry 32 is zero so std::countr_zero(0) == 32 indexes it safely.
 constexpr std::array<uint64_t, 33> CELL_PACKED = [] {
   std::array<uint64_t, 33> tbl{};
   for (uint32_t cell = 0; cell < BOARD_SIZE; ++cell) {
-    tbl[cell] = (uint64_t{cell} << 32) | (uint64_t{1U << cell} << 48);
+    tbl[cell] = (uint64_t{NEIGHBOUR_MASKS[cell]} << 32) |
+                (uint64_t{1U << cell} << 48);
   }
   return tbl;
 }();
@@ -298,7 +299,8 @@ void BoggleSolver::SolveImpl(const std::array<char, BOARD_SIZE> &board,
           for (; path_ptr != paths_end; ++path_ptr) {
             const PackedPath path = *path_ptr;
             const uint32_t node = static_cast<uint32_t>(path);
-            const uint32_t cell = static_cast<uint32_t>((path >> 32) & 0xFFFFU);
+            const uint32_t neighbours =
+                static_cast<uint32_t>((path >> 32) & INDEX_MASK);
             const uint32_t visited = static_cast<uint32_t>(path >> 48);
 
             const CompactTrie::Node nd = nodes[node];
@@ -310,8 +312,7 @@ void BoggleSolver::SolveImpl(const std::array<char, BOARD_SIZE> &board,
             *found_ptr = node;
             found_ptr += (mask >> 31);
 
-            const uint32_t keep =
-                NEIGHBOUR_MASKS[cell] & ~visited & matching_cells(mask);
+            const uint32_t keep = neighbours & ~visited & matching_cells(mask);
             *act_ptr = {mask, nd.first_child, visited, keep};
             act_ptr += (keep != 0);
           }

@@ -1,7 +1,6 @@
 #include "CompactTrie.h"
 
 // system includes
-#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <string>
@@ -30,6 +29,7 @@ CompactTrie::CompactTrie(const Dictionary &dictionary,
   queue.reserve(dictionary.GetTotalNodes());
   queue.push_back({Dictionary::GetRootIndex(), 0, 0, 0});
   nodes_.reserve(dictionary.GetTotalNodes());
+  size_t word_text_size = 0;
 
   for (size_t head = 0; head < queue.size(); ++head) {
     // Copy: push_back below may reallocate the queue
@@ -62,33 +62,36 @@ CompactTrie::CompactTrie(const Dictionary &dictionary,
 
     if (dictionary.IsWord(current.source) && current.depth >= min_word_length) {
       node.mask |= END_OF_WORD_BIT;
+      word_text_size += current.depth;
+      ++total_words_;
     }
     nodes_.push_back(node);
   }
 
-  // Rebuild the text of each word by walking up to the root
+  // Each word's length is already known, so write its letters backwards
+  // directly into the final buffer while following parent links.
   word_spans_.resize(nodes_.size());
-  std::string word;
-  for (size_t index = 0; index < nodes_.size(); ++index) {
-    if (!(nodes_[index].mask & END_OF_WORD_BIT)) {
-      continue;
-    }
-    word.clear();
-    for (size_t node = index; node != 0; node = queue[node].parent) {
-      if (queue[node].letter == LETTER_Q) {
-        word += "UQ"; // reversed below
-      } else {
-        word += static_cast<char>('A' + queue[node].letter);
+  word_text_.resize_and_overwrite(word_text_size, [&](char *text, size_t) {
+    size_t offset = 0;
+    for (size_t index = 0; index < nodes_.size(); ++index) {
+      if (!(nodes_[index].mask & END_OF_WORD_BIT)) {
+        continue;
+      }
+
+      const uint32_t length = queue[index].depth;
+      word_spans_[index] = (static_cast<uint32_t>(offset) << 8) | length;
+      offset += length;
+      char *end = text + offset;
+      for (size_t node = index; node != 0; node = queue[node].parent) {
+        const uint32_t letter = queue[node].letter;
+        if (letter == LETTER_Q) {
+          *--end = 'U';
+        }
+        *--end = static_cast<char>('A' + letter);
       }
     }
-    std::ranges::reverse(word);
-
-    ++total_words_;
-    word_spans_[index] =
-        (static_cast<uint32_t>(word_text_.size()) << 8) |
-        static_cast<uint32_t>(word.size());
-    word_text_ += word;
-  }
+    return offset;
+  });
 
   // Precompute the 2-letter lookup table (1,728 bytes, L1-resident) so the
   // solver can jump straight to depth-2 paths across the 84 board edges.

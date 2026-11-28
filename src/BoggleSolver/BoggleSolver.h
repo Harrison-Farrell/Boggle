@@ -130,7 +130,7 @@ private:
     // A path on the board that spells a prefix in the trie, packed into 64
     // bits:
     //   bits  0..31: trie node index
-    //   bits 32..47: last cell index (0..15)
+    //   bits 32..47: neighbours of the last cell (16 bits)
     //   bits 48..63: visited cell bitmask (16 bits)
     // Packing into uint64_t guarantees every candidate write is a single 64-bit
     // store instead of three narrow stores.
