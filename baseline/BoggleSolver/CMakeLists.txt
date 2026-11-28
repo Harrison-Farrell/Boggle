@@ -1,0 +1,2 @@
+add_library(BaselineBoggleSolver STATIC BoggleSolver.cpp)
+target_link_libraries(BaselineBoggleSolver PUBLIC BaselineBoggleBoard BaselineDictionary)

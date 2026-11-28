@@ -8,13 +8,18 @@ A C++23 Boggle solver focused on fast word search on a standard 4×4 board. It l
 
 The solver combines an immutable compact trie with a search that extends all paths one cell at a time. It supports owned string results or reusable buffers of word views, and multiple worker threads can share one trie. Boards can be seeded for reproducible runs.
 
-The [recorded benchmarks](#performance) show these cumulative gains by workload.
+The table compares the [textbook baseline](#textbook-baseline) with the main application. Each run shuffles and solves one million random boards, first on one thread and then on 32 threads. Both are Release builds run on the same Windows machine. The [recorded benchmarks](#performance) break the gains down by optimization round.
 
-| Workload | Baseline → optimized | Speedup |
-|:---|:---|:---|
-| Fixed-board solve, 2,000-word list, through Round 10 | 11,571 → 293 ns | **39.5× faster (97.5% less time)** |
-| Shuffle and solve one million boards, 2,000-word list, through Round 2 | 4.61 → 0.13 s | **35.5× faster (97.2% less time)** |
-| Shuffle and solve one million boards, 138,735-word list, through Round 2 | 19.8 → 0.50 s | **39.6× faster (97.5% less time)** |
+| Word list | Threads | Baseline → optimized | Speedup |
+|:---|:---:|:---|:---|
+| `basic_english_words_850.txt` | 1 | 10.83 → 0.261 s | **41.5× faster (97.6% less time)** |
+| `basic_english_words_850.txt` | 32 | 0.565 → 0.0278 s | **20.3× faster (95.1% less time)** |
+| `basic_english_words_2000.txt` | 1 | 15.99 → 0.356 s | **45.0× faster (97.8% less time)** |
+| `basic_english_words_2000.txt` | 32 | 0.879 → 0.0265 s | **33.1× faster (97.0% less time)** |
+| `doublet_words_5557.txt` | 1 | 28.34 → 0.518 s | **54.7× faster (98.2% less time)** |
+| `doublet_words_5557.txt` | 32 | 1.617 → 0.0330 s | **49.0× faster (98.0% less time)** |
+| `boggle_words_138735.txt` | 1 | 136.06 → 1.133 s | **120.1× faster (99.2% less time)** |
+| `boggle_words_138735.txt` | 32 | 5.292 → 0.0784 s | **67.5× faster (98.5% less time)** |
 
 ## How it works
 
@@ -79,52 +84,32 @@ ctest --test-dir build -C Release --output-on-failure
 (cd build/bin/benchmark && ./bm_BoggleSolver_Release)
 ```
 
+### Textbook baseline
+
+The `baseline/` directory mirrors the board, dictionary, and solver layout in `src/`. The baseline uses only the C++ standard library. It searches from each tile with recursive depth-first search, uses a visited grid to prevent tile reuse, and stops when the current string is absent from the dictionary's prefix set.
+
+After configuring for your platform, build the `SolveBoggleBoardBaseline` target. Like the main application, it displays and times one solved board, then times shuffling and solving one million boards on one thread and again using all available hardware threads.
+
+```powershell
+# Windows
+cmake --build build --config Release --target SolveBoggleBoardBaseline
+.\build\bin\app\Release\SolveBoggleBoardBaseline.exe .\resources\basic_english_words_2000.txt
+```
+
+```bash
+# Linux
+cmake --build build --target SolveBoggleBoardBaseline
+./build/bin/app/SolveBoggleBoardBaseline ./resources/basic_english_words_2000.txt
+```
+
 ## Documentation
 
 - [Boggle Solver, Line by Line](<docs/Boggle Solver, Line by Line.pdf>)
 - [Solving Boggle in 293 nanoseconds](<docs/Solving Boggle in 293 nanoseconds.pdf>)
 
-## Performance
+### Attempted Design Optimizations
 
-Recorded cumulative performance gains include:
-
-| Workload | Before → after | Total gain |
-|:---|:---|:---|
-| Original fixed-board solve, steps 1–13 | 11,571 → 1,051 ns | **90.9% less time; 11.0× faster** |
-| Original fixed-board solve, through Round 9, 2,000-word list | 11,571 → 341 ns | **97.1% less time; 33.9× faster** |
-| Original fixed-board solve, through Round 10, 2,000-word list | 11,571 → 293 ns | **97.5% less time; 39.5× faster** |
-| Million-board shuffle and solve, through Round 2, 2,000-word list | 4.61 → 0.13 s | **97.2% less time; 35.5× faster** |
-| Million-board shuffle and solve, through Round 2, 138,735-word list | 19.8 → 0.50 s | **97.5% less time; 39.6× faster** |
-| Million-board shuffle and solve, Round 8 → Round 9, 2,000-word list (1 / 32 threads) | 0.941 → 0.593 s / 0.0979 → 0.0471 s | **37.0% / 51.9% less time; 1.59× / 2.08× faster** |
-| Million-board shuffle and solve, Round 8 → Round 9, 138,735-word list (1 / 32 threads) | 3.628 → 2.638 s / 0.3041 → 0.1890 s | **27.3% / 37.8% less time; 1.38× / 1.61× faster** |
-| Million-board shuffle and solve, Round 9 → Round 10, 2,000-word list (1 / 32 threads) | 0.584 → 0.328 s / 0.0605 → 0.0400 s | **43.9% / 33.9% less time; 1.78× / 1.51× faster** |
-| Million-board shuffle and solve, Round 9 → Round 10, 138,735-word list (1 / 32 threads) | 2.656 → 1.212 s / 0.2146 → 0.1118 s | **54.4% / 47.9% less time; 2.19× / 1.92× faster** |
-| Varied-board solve with reused word views, Rounds 6–8, 2,000-word list | 1,183 → 804 ns | **32.0% less time; 1.47× faster** |
-| Varied-board solve with reused word views, Rounds 6–8, 138,735-word list | 5,818 → 3,579 ns | **38.5% less time; 1.63× faster** |
-| Varied-board solve with reused word views, Round 8 → Round 9, 2,000-word list | 817 → 540 ns | **33.9% less time; 1.51× faster** |
-| Varied-board solve with reused word views, Round 8 → Round 9, 138,735-word list | 3,503 → 2,609 ns | **25.5% less time; 1.34× faster** |
-| Varied-board solve with reused word views, Round 9 → Round 10, 2,000-word list | 582 → 335 ns | **42.5% less time; 1.74× faster** |
-| Varied-board solve with reused word views, Round 9 → Round 10, 138,735-word list | 2,774 → 1,277 ns | **54.0% less time; 2.17× faster** |
-
-These comparisons cover different stages and workloads: the million-board gains include multithreading, while the varied-board figures measure single-thread solving. They cannot be combined into one overall speed-up.
-
-### Round 11
-
-Each search path now stores its neighbor mask in the existing 64-bit state, removing a lookup during path filtering. Compact trie construction writes each word directly into its final buffer using the length and parent links already collected during traversal.
-
-Single-threaded Windows Release benchmarks used Clang 23.1.4 and an Intel Core i9-13900K. The varied-board benchmark cycled through 4,096 boards generated with seed `2024`, and the shuffle-and-solve benchmark shuffled before every solve using the same seed. The table shows the median paired reduction in wall time across four pairs with six repetitions per run and alternating run order.
-
-| Workload | 2,000-word list | 138,735-word list |
-|:---|---:|---:|
-| Varied-board solve, reused views | 6.4% | 3.6% |
-| Shuffle and solve, reused views | 11.6% | 8.2% |
-| Build compact trie from a loaded dictionary | 29.1% | 14.7% |
-
-The original fixed-board benchmark took 1.6% longer with the 2,000-word list. Both result APIs matched the baseline word sets and order across 8,192 board and dictionary combinations.
-
-### Proposed optimization review
-
-Single-threaded Release benchmarks on Windows with Clang 23.1.4 and an Intel Core i9-13900K used both bundled word lists. The solve benchmark cycled through 4,096 boards generated with seed `2024`. The shuffle-and-solve benchmark used the same seed and shuffled before every solve. Each comparison alternated baseline and candidate run order over four pairs, with six repetitions per run. The table reports the median of the paired wall-time changes. A negative value means the candidate took less time.
+The solve benchmark cycled through 4,096 boards generated with seed `2024`. The shuffle-and-solve benchmark used the same seed and shuffled before every solve. Each comparison alternated baseline and candidate run order over four pairs, with six repetitions per run. The table reports the median of the paired wall-time changes. A negative value means the candidate took less time.
 
 | Proposal | Varied-board solve, reused views (2,000 / 138,735 words) | Shuffle and solve, reused views (2,000 / 138,735 words) | Decision |
 |:---|---:|---:|:---|

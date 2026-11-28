@@ -31,6 +31,7 @@ else()
 endif()
 
 add_subdirectory(src)
+add_subdirectory(baseline)
 
 if(BUILD_TESTS)
     enable_testing()
