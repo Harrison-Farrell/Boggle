@@ -5,6 +5,7 @@ add_library(${LIBRARY_PREFIX}::${LIBRARY_NAME} ALIAS ${LIBRARY_NAME})
 
 target_sources(${LIBRARY_NAME} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/BoggleSolver.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/SolveTrace.cpp
 )
 
 target_link_directories(${LIBRARY_NAME} PUBLIC

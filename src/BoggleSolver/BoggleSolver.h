@@ -14,6 +14,8 @@
 #include "Dictionary/CompactTrie.h"
 #include "Dictionary/Dictionary.h"
 
+class SolveTrace;
+
 // Words shorter than this do not score in Boggle
 constexpr uint32_t MIN_WORD_LENGTH = 3;
 
@@ -107,6 +109,14 @@ public:
   void SolveInto(const std::array<char, BOARD_SIZE> &board,
                  std::vector<std::string_view> &words);
 
+  /// @brief Same as SolveInto, and records every step and memory access
+  /// @param board Flattened 1D boggle board
+  /// @param words Receives the same words as SolveInto
+  /// @param trace Cleared, then filled with this solve. Much slower than
+  /// SolveInto; intended for the visualiser and tests.
+  void SolveTraced(const std::array<char, BOARD_SIZE> &board,
+                   std::vector<std::string_view> &words, SolveTrace &trace);
+
   /// @brief Helper method to extract the neighbor count from packed data
   /// @param packed The packed 32-bit neighbor data
   /// @return The number of neighbors
@@ -122,10 +132,11 @@ public:
 
 private:
   // Instantiated in the implementation for strings and string views, so both
-  // APIs use the same search without an intermediate result vector.
-  template <typename Word>
+  // APIs use the same search without an intermediate result vector. Tracer is
+  // SolveTrace for SolveTraced(), or a type whose hooks are compiled out.
+  template <typename Word, typename Tracer>
   void SolveImpl(const std::array<char, BOARD_SIZE> &board,
-                 std::vector<Word> &found_words);
+                 std::vector<Word> &found_words, Tracer &tracer);
 
     // A path on the board that spells a prefix in the trie, packed into 64
     // bits:

@@ -22,6 +22,15 @@
 #include "BoggleBoard/BoggleBoard.h"
 #include "Dictionary/CompactTrie.h"
 #include "Dictionary/Dictionary.h"
+#include "SolveTrace.h"
+
+namespace {
+// Tracer for the normal entry points. Every hook in SolveImpl sits behind
+// `if constexpr (Tracer::kEnabled)`, so none of them is compiled in.
+struct NullTracer {
+  static constexpr bool kEnabled = false;
+};
+} // namespace
 
 BoggleSolver::BoggleSolver(const std::shared_ptr<Dictionary> &dictionary)
     : BoggleSolver(BuildTrie(dictionary)) {}
@@ -50,13 +59,21 @@ BoggleSolver::BuildTrie(const std::shared_ptr<Dictionary> &dictionary) {
 std::vector<std::string>
 BoggleSolver::Solve(const std::array<char, BOARD_SIZE> &board) {
   std::vector<std::string> found_words;
-  SolveImpl(board, found_words);
+  NullTracer tracer;
+  SolveImpl(board, found_words, tracer);
   return found_words;
 }
 
 void BoggleSolver::SolveInto(const std::array<char, BOARD_SIZE> &board,
                              std::vector<std::string_view> &words) {
-  SolveImpl(board, words);
+  NullTracer tracer;
+  SolveImpl(board, words, tracer);
+}
+
+void BoggleSolver::SolveTraced(const std::array<char, BOARD_SIZE> &board,
+                               std::vector<std::string_view> &words,
+                               SolveTrace &trace) {
+  SolveImpl(board, words, trace);
 }
 
 namespace {
@@ -136,11 +153,33 @@ struct WordViewIterator {
     return nodes_ptr < other.nodes_ptr;
   }
 };
+
+#if defined(__SSSE3__)
+constexpr bool SIMD_FILTER = true;
+#else
+constexpr bool SIMD_FILTER = false;
+#endif
+
+// Describes the solver's reusable buffers to a SolveTrace
+template <typename Paths, typename Active, typename Nodes, typename Bits>
+SolveTrace::SolverBuffers TraceBuffers(const Paths &level, const Paths &next,
+                                       const Active &active,
+                                       const Nodes &found_nodes,
+                                       const Bits &found_bits) {
+  auto buffer = [](const auto &vec) {
+    return SolveTrace::Buffer{vec.data(), vec.size() * sizeof(vec[0])};
+  };
+  return {buffer(level), buffer(next), buffer(active), buffer(found_nodes),
+          buffer(found_bits)};
+}
 } // namespace
 
-template <typename Word>
+template <typename Word, typename Tracer>
 void BoggleSolver::SolveImpl(const std::array<char, BOARD_SIZE> &board,
-                             std::vector<Word> &found_words) {
+                             std::vector<Word> &found_words,
+                             [[maybe_unused]] Tracer &tracer) {
+  static_assert(!Tracer::kEnabled || std::is_same_v<Word, std::string_view>,
+                "Only the string_view search records the emit stage");
   found_words.clear();
   if (!trie_) [[unlikely]] {
     return;
@@ -230,6 +269,14 @@ void BoggleSolver::SolveImpl(const std::array<char, BOARD_SIZE> &board,
   };
 #endif
 
+  if constexpr (Tracer::kEnabled) {
+    tracer.BeginSolve(board, trie,
+                      {clamped_letters, lower_letters, NEIGHBOUR_MASKS.data(),
+                       CELL_PACKED.data(), SIMD_FILTER},
+                      TraceBuffers(level_, next_level_, active_,
+                                   found_word_nodes_, found_word_bits_));
+  }
+
     // Seed the BFS queue directly at depth 2 using the precomputed 1,728-byte
     // 2-letter lookup table, bypassing Level 0 and Level 1 completely (no
     // depth-1 SIMD filtering, no Level-1 queue writes/reads, and zero keep>=3
@@ -250,11 +297,16 @@ void BoggleSolver::SolveImpl(const std::array<char, BOARD_SIZE> &board,
             nbrs &= nbrs - 1;
             const uint32_t n2 = row[clamped_letters[c1]];
             *lvl_ptr = uint64_t{n2} | v0_hi | CELL_PACKED[c1];
+            if constexpr (Tracer::kEnabled) {
+              tracer.SeedEdge(c0, c1, &row[clamped_letters[c1]], lvl_ptr);
+            }
             lvl_ptr += (n2 != 0);
           } while (nbrs != 0);
         }
         level_size = static_cast<size_t>(lvl_ptr - level_.data());
       } else {
+        // Only reached with a custom trie; this seeding is not traced
+
         const uint32_t root_mask = nodes[CompactTrie::GetRootIndex()].mask;
         const uint32_t root_first_child =
             nodes[CompactTrie::GetRootIndex()].first_child;
@@ -286,6 +338,12 @@ void BoggleSolver::SolveImpl(const std::array<char, BOARD_SIZE> &board,
                                               found_so_far + level_size + 1));
             found_ptr = found_word_nodes_.data() + found_so_far;
           }
+          if constexpr (Tracer::kEnabled) {
+            tracer.BeginLevel(level_size,
+                              TraceBuffers(level_, next_level_, active_,
+                                           found_word_nodes_,
+                                           found_word_bits_));
+          }
 
           // Phase A (Filter): load each trie node once, record candidate word
           // hits branchlessly without touching found_word_bits_ (deferred
@@ -314,6 +372,10 @@ void BoggleSolver::SolveImpl(const std::array<char, BOARD_SIZE> &board,
 
             const uint32_t keep = neighbours & ~visited & matching_cells(mask);
             *act_ptr = {mask, nd.first_child, visited, keep};
+            if constexpr (Tracer::kEnabled) {
+              tracer.FilterPath(path_ptr, &nodes[node], found_ptr - (mask >> 31),
+                                act_ptr, matching_cells(mask));
+            }
             act_ptr += (keep != 0);
           }
 
@@ -326,6 +388,10 @@ void BoggleSolver::SolveImpl(const std::array<char, BOARD_SIZE> &board,
           ActiveState *__restrict act_base = active_.data();
 
             while (act_ptr != act_base) {
+              if constexpr (Tracer::kEnabled) {
+                tracer.BeginExpandPass(
+                    static_cast<size_t>(act_ptr - act_base));
+              }
               ActiveState *__restrict write_act = act_base;
               for (const ActiveState *__restrict it = act_base; it != act_ptr;
                    ++it) {
@@ -347,6 +413,10 @@ void BoggleSolver::SolveImpl(const std::array<char, BOARD_SIZE> &board,
                 next_ptr += 1 + (k1 != 0);
 
                 *write_act = {st.mask, st.first_child, st.visited, k2};
+                if constexpr (Tracer::kEnabled) {
+                  tracer.ExpandEntry(it, &st, next_ptr - 1 - (k1 != 0),
+                                     write_act);
+                }
                 write_act += (k2 != 0);
               }
               act_ptr = write_act;
@@ -374,6 +444,10 @@ void BoggleSolver::SolveImpl(const std::array<char, BOARD_SIZE> &board,
               const uint64_t is_new = (bits & node_bit) == 0;
               bits |= node_bit;
               found_nodes[unique_count] = node;
+              if constexpr (Tracer::kEnabled) {
+                tracer.DedupCandidate(&found_nodes[i], &bits,
+                                      &found_nodes[unique_count], is_new != 0);
+              }
               unique_count += is_new;
             }
 
@@ -386,6 +460,11 @@ void BoggleSolver::SolveImpl(const std::array<char, BOARD_SIZE> &board,
                   WordViewIterator{found_nodes + unique_count, spans, text});
               for (size_t i = 0; i < unique_count; ++i) {
                 found_bits[found_nodes[i] >> 6] = 0;
+              }
+              if constexpr (Tracer::kEnabled) {
+                tracer.EmitWords(found_nodes, unique_count, spans,
+                                 found_words.data());
+                tracer.ClearFoundBits(found_nodes, unique_count, found_bits);
               }
             } else {
               found_words.reserve(unique_count);
