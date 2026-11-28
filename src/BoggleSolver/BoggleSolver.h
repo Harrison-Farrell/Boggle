@@ -19,50 +19,59 @@ class SolveTrace;
 // Words shorter than this do not score in Boggle
 constexpr uint32_t MIN_WORD_LENGTH = 3;
 
-// Helper macros for bit shifting
+// Layout of each packed ADJACENT_CELLS entry:
+//   bits  0..15: bitmask of the neighbouring cells (bit i = cell i)
+//   bits 16..19: number of neighbouring cells
 constexpr uint32_t COUNT_SHIFT = 16;
 constexpr uint32_t COUNT_MASK = 0xF;    // 4 bits (1111 in binary)
 constexpr uint32_t INDEX_MASK = 0xFFFF; // 16 bits (all 1s)
 
 /// @brief Helper method to precompute neighbour cells
+/// @return For each cell, its packed neighbour count and neighbour bitmask
 static constexpr std::array<uint32_t, BOARD_SIZE> CalculateNeighbours() {
-  std::array<uint32_t, BOARD_SIZE> adjacent_list{};
+  std::array<uint32_t, BOARD_SIZE> packed_neighbours_by_cell{};
 
-  // The 8 neighbour cells directions
-  constexpr int32_t x_options[NEIGHBOUR_CELLS]{-1, 0, 1, -1, 1, -1, 0, 1};
-  constexpr int32_t y_options[NEIGHBOUR_CELLS]{-1, -1, -1, 0, 0, 1, 1, 1};
+  // Column and row offsets of the 8 surrounding cells, paired by position
+  constexpr int32_t column_offsets[NEIGHBOUR_CELLS]{-1, 0, 1, -1, 1, -1, 0, 1};
+  constexpr int32_t row_offsets[NEIGHBOUR_CELLS]{-1, -1, -1, 0, 0, 1, 1, 1};
 
-  for (uint32_t i = 0; i < BOARD_SIZE; ++i) {
-    const auto x_cell = static_cast<int32_t>(i % BOARD_WIDTH);
-    const auto y_cell = static_cast<int32_t>(i / BOARD_WIDTH);
+  for (uint32_t cell_index = 0; cell_index < BOARD_SIZE; ++cell_index) {
+    const auto cell_column = static_cast<int32_t>(cell_index % BOARD_WIDTH);
+    const auto cell_row = static_cast<int32_t>(cell_index / BOARD_WIDTH);
 
-    uint32_t count = 0;
-    uint32_t packed = 0;
+    uint32_t neighbour_count = 0;
+    uint32_t neighbour_bitmask = 0;
 
-    for (uint32_t delta = 0; delta < NEIGHBOUR_CELLS; ++delta) {
-      const int32_t x_neighbour = x_cell + x_options[delta];
-      const int32_t y_neighbour = y_cell + y_options[delta];
+    for (uint32_t direction = 0; direction < NEIGHBOUR_CELLS; ++direction) {
+      const int32_t neighbour_column = cell_column + column_offsets[direction];
+      const int32_t neighbour_row = cell_row + row_offsets[direction];
 
-      if (x_neighbour >= 0 && x_neighbour < static_cast<int32_t>(BOARD_WIDTH) &&
-          y_neighbour >= 0 &&
-          y_neighbour < static_cast<int32_t>(BOARD_HEIGHT)) {
-        const uint32_t neighbour = (y_neighbour * BOARD_WIDTH) + x_neighbour;
+      const bool neighbour_is_on_board =
+          neighbour_column >= 0 &&
+          neighbour_column < static_cast<int32_t>(BOARD_WIDTH) &&
+          neighbour_row >= 0 &&
+          neighbour_row < static_cast<int32_t>(BOARD_HEIGHT);
+      if (neighbour_is_on_board) {
+        const uint32_t neighbour_index =
+            (neighbour_row * BOARD_WIDTH) + neighbour_column;
 
         // Set the bit corresponding to the neighbour index
-        packed |= (1U << neighbour);
-        count++;
+        neighbour_bitmask |= (1U << neighbour_index);
+        neighbour_count++;
       }
     }
     // Store the count in the upper bits and the bitmask in the lower bits
-    adjacent_list[i] = (count << COUNT_SHIFT) | packed;
+    packed_neighbours_by_cell[cell_index] =
+        (neighbour_count << COUNT_SHIFT) | neighbour_bitmask;
   }
-  return adjacent_list;
+  return packed_neighbours_by_cell;
 }
 
 /// @brief Solves a Boggle board for a given dictionary
 class BoggleSolver {
 public:
-  /// @brief Precomputed adjacent cells at compile time
+  /// @brief Precomputed adjacent cells at compile time, one packed entry per
+  /// cell (see COUNT_SHIFT for the layout)
   static constexpr std::array<uint32_t, BOARD_SIZE> ADJACENT_CELLS =
       CalculateNeighbours();
 
@@ -102,26 +111,27 @@ public:
   /// @brief Writes word views into a caller-owned buffer, retaining its
   /// capacity
   /// @param board Flattened 1D boggle board
-  /// @param words Cleared before searching, including with a null trie
+  /// @param found_words Cleared before searching, including with a null trie
   /// @details Views refer to immutable trie text and remain valid while that
   /// CompactTrie is alive, including across later solves. Retain the shared
   /// trie if views must outlive this solver. No word text is copied.
   void SolveInto(const std::array<char, BOARD_SIZE> &board,
-                 std::vector<std::string_view> &words);
+                 std::vector<std::string_view> &found_words);
 
   /// @brief Same as SolveInto, and records every step and memory access
   /// @param board Flattened 1D boggle board
-  /// @param words Receives the same words as SolveInto
+  /// @param found_words Receives the same words as SolveInto
   /// @param trace Cleared, then filled with this solve. Much slower than
   /// SolveInto; intended for the visualiser and tests.
   void SolveTraced(const std::array<char, BOARD_SIZE> &board,
-                   std::vector<std::string_view> &words, SolveTrace &trace);
+                   std::vector<std::string_view> &found_words,
+                   SolveTrace &trace);
 
   /// @brief Helper method to extract the neighbor count from packed data
-  /// @param packed The packed 32-bit neighbor data
+  /// @param packed_neighbours One ADJACENT_CELLS entry
   /// @return The number of neighbors
-  static constexpr uint32_t GetNeighborCount(uint32_t packed) {
-    return (packed >> COUNT_SHIFT) & COUNT_MASK;
+  static constexpr uint32_t GetNeighborCount(uint32_t packed_neighbours) {
+    return (packed_neighbours >> COUNT_SHIFT) & COUNT_MASK;
   }
 
   /// @brief Returns precomputed adjacent cells
@@ -134,9 +144,9 @@ private:
   // Instantiated in the implementation for strings and string views, so both
   // APIs use the same search without an intermediate result vector. Tracer is
   // SolveTrace for SolveTraced(), or a type whose hooks are compiled out.
-  template <typename Word, typename Tracer>
+  template <typename WordType, typename Tracer>
   void SolveImpl(const std::array<char, BOARD_SIZE> &board,
-                 std::vector<Word> &found_words, Tracer &tracer);
+                 std::vector<WordType> &found_words, Tracer &tracer);
 
     // A path on the board that spells a prefix in the trie, packed into 64
     // bits:
@@ -147,13 +157,19 @@ private:
     // store instead of three narrow stores.
     using PackedPath = uint64_t;
 
-    // Surviving non-dead path queued between the SIMD filter pass (Phase A) and
-    // the branchless 2-slot expansion pass (Phase B).
+    // A path that can still grow, queued between the filter pass (Phase A)
+    // and the branchless 2-slot expansion pass (Phase B). Each Phase B pass
+    // removes up to two cells from cells_to_extend_into until none remain.
     struct alignas(16) ActiveState {
-      uint32_t mask;        // raw CompactTrie node mask (children + word bit)
-      uint32_t first_child; // index of the node's first child
-      uint32_t visited;     // 16-bit visited cell bitmask
-      uint32_t keep;        // non-zero 16-bit bitmask of matching neighbours
+      // Raw CompactTrie::Node::mask of the path's node (children + word bit)
+      uint32_t trie_node_mask;
+      // CompactTrie index of that node's first child
+      uint32_t first_child_index;
+      // 16-bit bitmask of the cells already used by the path
+      uint32_t visited_cells;
+      // Non-zero 16-bit bitmask of adjacent, unvisited cells whose letter has
+      // a child in the trie node: each one extends the path by one cell
+      uint32_t cells_to_extend_into;
     };
 
     // Read-only, so one trie can be shared by solvers on several threads
@@ -161,12 +177,12 @@ private:
 
     // Paths of the current length, and the paths one cell longer built from
     // them. Kept between solves so their capacity is reused.
-    std::vector<PackedPath> level_;
-    std::vector<PackedPath> next_level_;
+    std::vector<PackedPath> current_level_paths_;
+    std::vector<PackedPath> next_level_paths_;
 
-    // Surviving paths (keep != 0) passed from Phase A to Phase B within a
-    // level.
-    std::vector<ActiveState> active_;
+    // Paths that can still grow (cells_to_extend_into != 0), passed from
+    // Phase A to Phase B within a level.
+    std::vector<ActiveState> paths_to_extend_;
 
     // One bit per trie node, set during post-search deduplication so each found
     // word is listed once. Only the 64-bit blocks touched by found words are

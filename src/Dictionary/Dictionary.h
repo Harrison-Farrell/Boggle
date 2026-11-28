@@ -47,35 +47,35 @@ public:
 
   /// @brief Gets the index of the next node for a given character
   /// @param current_node_index The index of the current node
-  /// @param next_char The character to move to
+  /// @param next_letter The upper case letter ('A'..'Z') to move to
   /// @return The index of the next node, or -1 if not found
-  int32_t GetNextNodeIndex(int32_t current_node_index, char next_char) const {
-    const int char_index = static_cast<unsigned char>(next_char) - 'A';
+  int32_t GetNextNodeIndex(int32_t current_node_index, char next_letter) const {
+    const int letter_index = static_cast<unsigned char>(next_letter) - 'A';
     return GetNextNodeIndex(current_node_index,
-                            static_cast<uint8_t>(char_index));
+                            static_cast<uint8_t>(letter_index));
   }
 
-  /// @brief Gets the index of the next node for a given character
+  /// @brief Gets the index of the next node for a given letter index
   /// @param current_node_index The index of the current node
-  /// @param next_char The character to move to
+  /// @param letter_index The letter to move to, 'A' = 0 up to 'Z' = 25
   /// @return The index of the next node, or -1 if not found
   int32_t GetNextNodeIndex(int32_t current_node_index,
-                           uint8_t char_index) const {
+                           uint8_t letter_index) const {
     if (current_node_index < 0 ||
         current_node_index >= static_cast<int32_t>(arena_.size()))
         [[unlikely]] {
       return -1;
     }
-    if (char_index >= ALPHABET_SIZE) [[unlikely]] {
+    if (letter_index >= ALPHABET_SIZE) [[unlikely]] {
       return -1;
     }
 
     // Use children_mask to reduce array access
-    if (!(arena_[current_node_index].children_mask & (1 << char_index))) {
+    if (!(arena_[current_node_index].children_mask & (1 << letter_index))) {
       return -1;
     }
 
-    return arena_[current_node_index].children[char_index];
+    return arena_[current_node_index].children[letter_index];
   }
 
   /// @brief Gets the total number of nodes in the trie
@@ -83,25 +83,25 @@ public:
   size_t GetTotalNodes() const { return arena_.size(); }
 
   /// @brief Checks if a node marks the end of a valid word
-  /// @param index The index of the node to check
+  /// @param node_index The index of the node to check
   /// @return True if the node is the end of a word, false otherwise
-  bool IsWord(int32_t index) const {
-    if (index < 0 || index >= static_cast<int32_t>(arena_.size()))
+  bool IsWord(int32_t node_index) const {
+    if (node_index < 0 || node_index >= static_cast<int32_t>(arena_.size()))
         [[unlikely]] {
       return false;
     }
-    return arena_[index].is_end_of_word;
+    return arena_[node_index].is_end_of_word;
   }
 
   /// @brief Gets the letters that have a child node
-  /// @param index The index of the node
+  /// @param node_index The index of the node
   /// @return Bit i is set if letter 'A' + i has a child, 0 if out of range
-  uint32_t GetChildrenMask(int32_t index) const {
-    if (index < 0 || index >= static_cast<int32_t>(arena_.size()))
+  uint32_t GetChildrenMask(int32_t node_index) const {
+    if (node_index < 0 || node_index >= static_cast<int32_t>(arena_.size()))
         [[unlikely]] {
       return 0;
     }
-    return arena_[index].children_mask;
+    return arena_[node_index].children_mask;
   }
 
   // Only handling upper case english letters
@@ -110,21 +110,23 @@ public:
 private:
   // Trie node structure
   struct Node {
-    // Mask to reduce array access
+    // Bit i is set if children[i] exists; checked before reading the array
     uint32_t children_mask = 0;
     bool is_end_of_word = false;
+    // Arena index of the child for each letter ('A' = 0), or -1 if none
     std::array<int32_t, ALPHABET_SIZE> children;
     // Set all children nodes as -1 (non-existant path)
     Node() { children.fill(-1); }
   };
 
-  // Vector to hold all nodes contiguously
+  // Every node of the trie stored contiguously; nodes refer to each other by
+  // index into this vector. Index 0 is the root.
   std::vector<Node> arena_;
 };
 
 /// @brief Reads words from a file and inserts them into data structure
-/// @param filename The name of the file to read from
-/// @return A shared pointer to the Dictionary
-std::shared_ptr<Dictionary> ReadWordsFromFile(const std::string &filename);
+/// @param file_path Path of a text file of whitespace separated words
+/// @return A shared pointer to the Dictionary, or nullptr on failure
+std::shared_ptr<Dictionary> ReadWordsFromFile(const std::string &file_path);
 
 #endif // DICTIONARY_H

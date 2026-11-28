@@ -115,22 +115,27 @@ public:
     size_t bytes = 0;
   };
 
-  /// @brief The solver buffers, in the solver's naming
+  /// @brief The solver buffers, named after the BoggleSolver members
   struct SolverBuffers {
-    Buffer level;
-    Buffer next_level;
-    Buffer active;
-    Buffer found_nodes;
-    Buffer found_bits;
+    Buffer current_level_paths; // paths of the level being filtered
+    Buffer next_level_paths;    // paths one cell longer, being written
+    Buffer paths_to_extend;     // Phase A survivors expanded by Phase B
+    Buffer found_word_nodes;    // trie node of every word hit
+    Buffer found_word_bits;     // one bit per trie node, for deduplication
   };
 
   /// @brief The per-solve and constant lookup tables of the solver
   struct SolverTables {
-    const uint8_t *clamped_letters = nullptr; // 16 entries
-    const uint32_t *lower_letters = nullptr;  // 33 entries
-    const uint32_t *neighbour_masks = nullptr; // 16 entries
-    const uint64_t *cell_packed = nullptr;     // 33 entries
-    bool simd = false; // true if the SSSE3 filter was compiled in
+    // Letter of each cell as 0..25, or INVALID_LETTER. 16 entries
+    const uint8_t *letter_index_by_cell = nullptr;
+    // Bitmask of the letters before each cell's letter. 33 entries
+    const uint32_t *letters_before_cell_letter = nullptr;
+    // Bitmask of the neighbours of each cell. 16 entries
+    const uint32_t *neighbour_masks = nullptr;
+    // Upper 32 bits of a packed path ending on each cell. 33 entries
+    const uint64_t *path_upper_bits_for_cell = nullptr;
+    // True if the SSSE3 filter was compiled in
+    bool used_simd_filter = false;
   };
 
   // ---- Hooks called by BoggleSolver --------------------------------------
@@ -138,24 +143,38 @@ public:
   void BeginSolve(const std::array<char, BOARD_SIZE> &board,
                   const CompactTrie &trie, const SolverTables &tables,
                   const SolverBuffers &buffers);
-  void SeedEdge(uint32_t c0, uint32_t c1, const uint16_t *pair_entry,
-                const uint64_t *slot);
-  void BeginLevel(size_t level_size, const SolverBuffers &buffers);
-  void FilterPath(const uint64_t *path, const CompactTrie::Node *node,
-                  const uint32_t *found_slot, const void *active_slot,
-                  uint32_t matching);
-  void BeginExpandPass(size_t active_count);
-  /// @param entry Address of the active entry in active_
+  /// @param pair_table_entry The 2-letter table entry that was read
+  /// @param path_slot Where the 2-cell path was written
+  void SeedEdge(uint32_t first_cell, uint32_t second_cell,
+                const uint16_t *pair_table_entry, const uint64_t *path_slot);
+  void BeginLevel(size_t current_level_path_count,
+                  const SolverBuffers &buffers);
+  /// @param word_hit_slot Where the word hit was (perhaps speculatively)
+  /// written
+  /// @param extendable_slot Where the path's ActiveState was written
+  /// @param matching_cells Cells whose letter has a child in the node
+  void FilterPath(const uint64_t *path, const CompactTrie::Node *trie_node,
+                  const uint32_t *word_hit_slot, const void *extendable_slot,
+                  uint32_t matching_cells);
+  void BeginExpandPass(size_t extendable_path_count);
+  /// @param entry Address of the entry in the solver's paths_to_extend_
   /// @param entry_value The entry as read, before an in-place write
   /// overwrites it
+  /// @param next_level_slots The two path slots written in the next level
+  /// @param compacted_slot Where the entry was written back for the next pass
   void ExpandEntry(const void *entry, const void *entry_value,
-                   const uint64_t *next_slot, const void *write_slot);
-  void DedupCandidate(const uint32_t *candidate, const uint64_t *bits_block,
-                      const uint32_t *out_slot, bool is_new);
-  void EmitWords(const uint32_t *nodes, size_t count,
-                 const uint32_t *spans, const std::string_view *out);
-  void ClearFoundBits(const uint32_t *nodes, size_t count,
-                      const uint64_t *found_bits);
+                   const uint64_t *next_level_slots,
+                   const void *compacted_slot);
+  /// @param word_hit The word hit being checked
+  /// @param found_bits_block The 64-bit block holding its found bit
+  /// @param unique_slot Where it was written if it is the first sighting
+  void DedupCandidate(const uint32_t *word_hit, const uint64_t *found_bits_block,
+                      const uint32_t *unique_slot, bool is_first_sighting);
+  void EmitWords(const uint32_t *word_nodes, size_t word_count,
+                 const uint32_t *word_spans,
+                 const std::string_view *output_words);
+  void ClearFoundBits(const uint32_t *word_nodes, size_t word_count,
+                      const uint64_t *found_word_bits);
 
   // ---- Results -----------------------------------------------------------
 
@@ -166,16 +185,16 @@ public:
 
   /// @brief True if the solver used the SSSE3 filter. The scalar fallback
   /// reads per-letter cell masks that the trace does not record.
-  bool UsedSimdFilter() const { return simd_; }
+  bool UsedSimdFilter() const { return used_simd_filter_; }
 
   /// @brief Region index of the trie node array
-  uint16_t NodesRegion() const { return nodes_region_; }
+  uint16_t NodesRegion() const { return trie_nodes_region_; }
 
   /// @brief Region index of the solver's active-path buffer
-  uint16_t ActiveRegion() const { return active_region_; }
+  uint16_t ActiveRegion() const { return paths_to_extend_region_; }
 
   /// @brief Region index of the solver's word-hit buffer
-  uint16_t FoundNodesRegion() const { return found_nodes_region_; }
+  uint16_t FoundNodesRegion() const { return found_word_nodes_region_; }
 
   /// @brief Region index of the caller's word output, or NO_REGION
   uint16_t OutputRegion() const { return output_region_; }
@@ -184,39 +203,51 @@ public:
   uint16_t FindRegion(uint64_t address) const;
 
 private:
+  /// @return Index of the new region
   uint16_t AddRegion(std::string name, RegionKind kind, const void *base,
-                     size_t bytes, uint32_t element);
-  void Rebase(uint16_t region, const Buffer &buffer);
+                     size_t size_in_bytes, uint32_t element_size);
+  /// @brief Points a region at a buffer's current address and size, which
+  /// change when the solver resizes or swaps its buffers
+  void Rebase(uint16_t region_index, const Buffer &buffer);
+  /// @brief Starts a step; accesses recorded after this belong to it
   Step &PushStep(StepKind kind);
+  /// @brief Closes a step, copying in its access count and queue sizes
   void Finish(Step &step);
-  void Read(const void *address, uint32_t size);
-  void Write(const void *address, uint32_t size, bool speculative = false);
+  void Read(const void *address, uint32_t size_in_bytes);
+  void Write(const void *address, uint32_t size_in_bytes,
+             bool speculative = false);
 
   std::array<char, BOARD_SIZE> board_{};
-  bool simd_ = false;
+  bool used_simd_filter_ = false;
   SolverTables tables_;
 
   std::vector<Region> regions_;
   std::vector<Step> steps_;
   std::vector<Access> accesses_;
 
-  uint16_t nodes_region_ = NO_REGION;
-  uint16_t paths_a_region_ = NO_REGION;
-  uint16_t paths_b_region_ = NO_REGION;
-  uint16_t active_region_ = NO_REGION;
-  uint16_t found_nodes_region_ = NO_REGION;
-  uint16_t found_bits_region_ = NO_REGION;
+  uint16_t trie_nodes_region_ = NO_REGION;
+  // The solver swaps its current and next level buffers every level, so
+  // these two regions are named by buffer, not by role
+  uint16_t paths_buffer_a_region_ = NO_REGION;
+  uint16_t paths_buffer_b_region_ = NO_REGION;
+  uint16_t paths_to_extend_region_ = NO_REGION;
+  uint16_t found_word_nodes_region_ = NO_REGION;
+  uint16_t found_word_bits_region_ = NO_REGION;
   uint16_t output_region_ = NO_REGION;
 
   // Running state copied into every step
-  uint8_t level_ = 0;
-  uint8_t pass_ = 0;
+  uint8_t current_level_ = 0; // cells in the paths being read
+  uint8_t current_pass_ = 0;  // Phase B compaction pass
   uint32_t levels_begun_ = 0;
   uint32_t passes_begun_ = 0;
-  uint32_t seeds_ = 0;
-  uint32_t last_seed_cell_ = 0xFFFFFFFF;
-  Step counters_;
-  const uint8_t *active_base_ = nullptr;
+  uint32_t seed_edges_traced_ = 0;
+  // Start cell of the previous seed edge, to record its once-per-cell loads
+  uint32_t previous_seed_first_cell_ = 0xFFFFFFFF;
+  // Only the queue size and region fields are used; see Finish()
+  Step running_queue_state_;
+  // Start of the solver's paths_to_extend_ buffer, to turn addresses into
+  // entry indices
+  const uint8_t *paths_to_extend_start_ = nullptr;
 };
 
 #endif // SOLVE_TRACE_H

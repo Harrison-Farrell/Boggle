@@ -52,23 +52,29 @@ public:
 
   /// @brief Gets the child of a node for a letter
   /// @param node_index A valid node index
-  /// @param letter Letter index, 'A' = 0, up to INVALID_LETTER
+  /// @param letter_index Letter index, 'A' = 0, up to INVALID_LETTER
   /// @return The index of the child node, or -1 if there is none
-  int32_t GetNextNodeIndex(int32_t node_index, uint32_t letter) const {
+  int32_t GetNextNodeIndex(int32_t node_index, uint32_t letter_index) const {
     const Node node = nodes_[node_index];
-    const uint32_t letter_bit = 1U << letter;
+    const uint32_t letter_bit = 1U << letter_index;
     if (!(node.mask & letter_bit)) {
       return -1;
     }
-    return GetKnownChildIndex(node_index, letter_bit - 1);
+    const uint32_t letters_before_this_one = letter_bit - 1;
+    return GetKnownChildIndex(node_index, letters_before_this_one);
   }
 
-  /// @pre The child exists and lower_letters contains exactly the bits below
-  /// its letter. Children are stored in ascending letter order.
-  int32_t GetKnownChildIndex(int32_t node_index, uint32_t lower_letters) const {
+  /// @brief Gets the child of a node for a letter known to have a child
+  /// @pre The child exists and letters_before_child_letter contains exactly
+  /// the bits below its letter. Children are stored in ascending letter order,
+  /// so counting the node's children among those letters gives the offset of
+  /// the wanted child from the first one.
+  int32_t GetKnownChildIndex(int32_t node_index,
+                             uint32_t letters_before_child_letter) const {
     const Node node = nodes_[node_index];
-    return static_cast<int32_t>(node.first_child +
-                                std::popcount(node.mask & lower_letters));
+    return static_cast<int32_t>(
+        node.first_child +
+        std::popcount(node.mask & letters_before_child_letter));
   }
 
   /// @brief Gets the index of the child for the lowest letter of a node
@@ -100,8 +106,11 @@ public:
   /// @param node_index A node for which IsWord() is true
   /// @return The word in upper case, "Q" written as "QU"
   std::string_view GetWord(int32_t node_index) const {
-    const uint32_t span = word_spans_[node_index];
-    return std::string_view(word_text_.data() + (span >> 8), span & 0xFFU);
+    const uint32_t packed_word_span = word_spans_[node_index];
+    const uint32_t word_offset_in_text = packed_word_span >> 8;
+    const uint32_t word_length = packed_word_span & 0xFFU;
+    return std::string_view(word_text_.data() + word_offset_in_text,
+                            word_length);
   }
 
   /// @brief Gets the total number of nodes
@@ -119,36 +128,45 @@ public:
   /// @brief Direct read-only pointer to the flat word text buffer
   const char *GetWordTextData() const { return word_text_.data(); }
 
-  /// @brief Gets the precomputed 2-letter lookup table indexed as [l0][l1]
+  /// @brief Gets the precomputed 2-letter lookup table, indexed as
+  /// [first_letter][second_letter]
   /// @details Row and column INVALID_LETTER (26) are all zeros so invalid
   /// board cells resolve to 0 without branching. Value 0 means no valid
   /// depth-2 node (or a dead depth-2 leaf with no word and no children).
   const std::array<uint16_t, PAIR_TABLE_STRIDE> *GetPairNodeTable() const {
-    return pair_nodes_.data();
+    return depth2_node_by_letter_pair_.data();
   }
 
   /// @brief True if any 1-cell (depth-1) node is marked as a word
-  bool HasDepth1Words() const { return has_depth1_words_; }
+  bool HasDepth1Words() const { return has_one_letter_words_; }
 
 private:
+  // Bits of Node::mask that hold child letters (bits 0-25)
   static constexpr uint32_t CHILDREN_MASK =
       (1U << Dictionary::ALPHABET_SIZE) - 1;
 
+  // All nodes in breadth-first order; index 0 is the root
   std::vector<Node> nodes_;
   size_t total_words_ = 0;
-  bool has_depth1_words_ = false;
+  // True if any single-letter word is marked; the solver then cannot start
+  // its search from 2-letter paths
+  bool has_one_letter_words_ = false;
 
   // Words are only read when found, so they are kept out of the node array.
-  // Each span packs (offset << 8) | length into 4 bytes.
+  // word_text_ holds every word back to back with no separators.
+  // word_spans_[node_index] packs (offset into word_text_ << 8) | word length
+  // into 4 bytes, and is only meaningful for nodes marked as words.
   std::string word_text_;
   std::vector<uint32_t> word_spans_;
 
-  // Direct 2-letter node index table: pair_nodes_[l0][l1] gives the depth-2
+  // Direct 2-letter node index table:
+  // depth2_node_by_letter_pair_[first_letter][second_letter] gives the depth-2
   // trie node index (always <= 702 in BFS order, fitting in uint16_t), or 0
   // if that 2-letter prefix cannot lead to any word. Each 64-byte row fits in
   // one cache line, and row/col 26 (INVALID_LETTER) are always 0.
   alignas(64) std::array<std::array<uint16_t, PAIR_TABLE_STRIDE>,
-                         Dictionary::ALPHABET_SIZE + 1> pair_nodes_{};
+                         Dictionary::ALPHABET_SIZE + 1>
+      depth2_node_by_letter_pair_{};
 };
 
 #endif // COMPACT_TRIE_H

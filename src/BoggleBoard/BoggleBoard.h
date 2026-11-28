@@ -26,8 +26,8 @@ public:
 
   /// @brief Constructs a board with a fixed seed, giving a reproducible
   /// sequence of boards (useful for benchmarks and tests)
-  /// @param seed seed for the random number generator
-  explicit BoggleBoard(uint32_t seed);
+  /// @param random_seed seed for the random number generator
+  explicit BoggleBoard(uint32_t random_seed);
 
   /// @brief Default destructor for BoggleBoard
   ~BoggleBoard() = default;
@@ -45,49 +45,63 @@ public:
   /// consuming four inline 64-bit Xoshiro256++ outputs (32 random bytes: 15
   /// swaps and 16 face rolls) with zero divisions and zero out-of-line calls.
   inline void Shuffle() {
-    auto step = [&]<uint32_t I>(uint64_t r_swap, uint64_t r_face) {
-      const uint32_t swap =
-          ((static_cast<uint32_t>(r_swap) & 0xFFU) * (I + 1U)) >> 8;
-      const uint8_t die = dice_order_[swap];
-      dice_order_[swap] = dice_order_[I];
-      dice_order_[I] = die;
-      const uint32_t face =
-          ((static_cast<uint32_t>(r_face) & 0xFFU) * DICE_FACES) >> 8;
-      board_[I] = STANDARD_DICE[die][face];
+    // One step of the Fisher-Yates shuffle: pick a random die from positions
+    // 0..board_position, swap it into board_position, then roll it.
+    // Each random byte is scaled into range with a multiply-and-shift
+    // ((byte * range) >> 8) instead of a slower modulo.
+    auto place_random_die_at = [&]<uint32_t board_position>(
+                                   uint64_t random_bits_for_swap,
+                                   uint64_t random_bits_for_face) {
+      const uint32_t random_swap_position =
+          ((static_cast<uint32_t>(random_bits_for_swap) & 0xFFU) *
+           (board_position + 1U)) >>
+          8;
+      const uint8_t chosen_die = dice_order_[random_swap_position];
+      dice_order_[random_swap_position] = dice_order_[board_position];
+      dice_order_[board_position] = chosen_die;
+      const uint32_t rolled_face =
+          ((static_cast<uint32_t>(random_bits_for_face) & 0xFFU) *
+           DICE_FACES) >>
+          8;
+      board_[board_position] = STANDARD_DICE[chosen_die][rolled_face];
     };
 
-    const uint64_t r0 = NextRandom64();
-    const uint64_t r1 = NextRandom64();
-    const uint64_t r2 = NextRandom64();
-    const uint64_t r3 = NextRandom64();
+    // 32 random bytes, one byte per decision. The "high" words drive board
+    // positions 15..8 and the "low" words positions 7..0, lowest byte first.
+    // The order of these calls fixes the board produced by a given seed.
+    const uint64_t swaps_high = NextRandom64(); // swap bytes, positions 15..8
+    const uint64_t swaps_low = NextRandom64();  // swap bytes, positions 7..1
+    const uint64_t faces_high = NextRandom64(); // face bytes, positions 15..8
+    const uint64_t faces_low = NextRandom64();  // face bytes, positions 7..0
 
-    step.template operator()<15>(r0, r2);
-    step.template operator()<14>(r0 >> 8, r2 >> 8);
-    step.template operator()<13>(r0 >> 16, r2 >> 16);
-    step.template operator()<12>(r0 >> 24, r2 >> 24);
-    step.template operator()<11>(r0 >> 32, r2 >> 32);
-    step.template operator()<10>(r0 >> 40, r2 >> 40);
-    step.template operator()<9>(r0 >> 48, r2 >> 48);
-    step.template operator()<8>(r0 >> 56, r2 >> 56);
+    place_random_die_at.template operator()<15>(swaps_high, faces_high);
+    place_random_die_at.template operator()<14>(swaps_high >> 8, faces_high >> 8);
+    place_random_die_at.template operator()<13>(swaps_high >> 16, faces_high >> 16);
+    place_random_die_at.template operator()<12>(swaps_high >> 24, faces_high >> 24);
+    place_random_die_at.template operator()<11>(swaps_high >> 32, faces_high >> 32);
+    place_random_die_at.template operator()<10>(swaps_high >> 40, faces_high >> 40);
+    place_random_die_at.template operator()<9>(swaps_high >> 48, faces_high >> 48);
+    place_random_die_at.template operator()<8>(swaps_high >> 56, faces_high >> 56);
 
-    step.template operator()<7>(r1, r3);
-    step.template operator()<6>(r1 >> 8, r3 >> 8);
-    step.template operator()<5>(r1 >> 16, r3 >> 16);
-    step.template operator()<4>(r1 >> 24, r3 >> 24);
-    step.template operator()<3>(r1 >> 32, r3 >> 32);
-    step.template operator()<2>(r1 >> 40, r3 >> 40);
-    step.template operator()<1>(r1 >> 48, r3 >> 48);
+    place_random_die_at.template operator()<7>(swaps_low, faces_low);
+    place_random_die_at.template operator()<6>(swaps_low >> 8, faces_low >> 8);
+    place_random_die_at.template operator()<5>(swaps_low >> 16, faces_low >> 16);
+    place_random_die_at.template operator()<4>(swaps_low >> 24, faces_low >> 24);
+    place_random_die_at.template operator()<3>(swaps_low >> 32, faces_low >> 32);
+    place_random_die_at.template operator()<2>(swaps_low >> 40, faces_low >> 40);
+    place_random_die_at.template operator()<1>(swaps_low >> 48, faces_low >> 48);
 
-    const uint32_t face0 =
-        ((static_cast<uint32_t>(r3 >> 56) & 0xFFU) * DICE_FACES) >> 8;
-    board_[0] = STANDARD_DICE[dice_order_[0]][face0];
+    // Position 0 has nothing left to swap with; only its face is rolled.
+    const uint32_t rolled_face_for_position_0 =
+        ((static_cast<uint32_t>(faces_low >> 56) & 0xFFU) * DICE_FACES) >> 8;
+    board_[0] = STANDARD_DICE[dice_order_[0]][rolled_face_for_position_0];
   }
 
   /// @brief Gets the character at the given row and column
-  /// @param row row index
-  /// @param col column index
+  /// @param row_index row index, 0 at the top
+  /// @param column_index column index, 0 at the left
   /// @return character at the specified location, or '\0' if out of bounds
-  char GetCharAtIndex(uint32_t row, uint32_t col) const;
+  char GetCharAtIndex(uint32_t row_index, uint32_t column_index) const;
 
   /// @brief Returns the 2D boggle board
   /// @return 4x4 array of characters representing the board
@@ -108,16 +122,16 @@ private:
 // std::mt19937), period 2^256 - 1, passes BigCrush/PractRand, and inlines
 // directly into Shuffle() with zero out-of-line function calls.
 inline uint64_t NextRandom64() {
-  const uint64_t result =
+  const uint64_t random_output =
       std::rotl(rng_state_[0] + rng_state_[3], 23) + rng_state_[0];
-  const uint64_t t = rng_state_[1] << 17;
+  const uint64_t shifted_state_word_1 = rng_state_[1] << 17;
   rng_state_[2] ^= rng_state_[0];
   rng_state_[3] ^= rng_state_[1];
   rng_state_[1] ^= rng_state_[2];
   rng_state_[0] ^= rng_state_[3];
-  rng_state_[2] ^= t;
+  rng_state_[2] ^= shifted_state_word_1;
   rng_state_[3] = std::rotl(rng_state_[3], 45);
-  return result;
+  return random_output;
 }
 
 // Stored as a flat 2D table (aligned to 8 bytes per die) rather than

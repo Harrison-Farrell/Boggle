@@ -38,13 +38,16 @@ BoggleSolver::BoggleSolver(const std::shared_ptr<Dictionary> &dictionary)
 BoggleSolver::BoggleSolver(std::shared_ptr<const CompactTrie> trie)
     : trie_(std::move(trie)) {
   if (trie_) {
-    found_word_bits_.resize((trie_->GetTotalNodes() + 63) / 64, 0);
+    constexpr size_t BITS_PER_BLOCK = 64;
+    found_word_bits_.resize(
+        (trie_->GetTotalNodes() + BITS_PER_BLOCK - 1) / BITS_PER_BLOCK, 0);
     // Most boards produce under 200 candidate word hits; start with small
     // L1-friendly buffers rather than allocating per-dictionary-size arrays.
+    // All of them grow on demand during a solve.
     found_word_nodes_.resize(1024);
-    level_.resize(256);
-    next_level_.resize(256 * NEIGHBOUR_CELLS + 2);
-    active_.resize(256);
+    current_level_paths_.resize(256);
+    next_level_paths_.resize(256 * NEIGHBOUR_CELLS + 2);
+    paths_to_extend_.resize(256);
   }
 }
 
@@ -59,44 +62,63 @@ BoggleSolver::BuildTrie(const std::shared_ptr<Dictionary> &dictionary) {
 std::vector<std::string>
 BoggleSolver::Solve(const std::array<char, BOARD_SIZE> &board) {
   std::vector<std::string> found_words;
-  NullTracer tracer;
-  SolveImpl(board, found_words, tracer);
+  NullTracer no_tracing;
+  SolveImpl(board, found_words, no_tracing);
   return found_words;
 }
 
 void BoggleSolver::SolveInto(const std::array<char, BOARD_SIZE> &board,
-                             std::vector<std::string_view> &words) {
-  NullTracer tracer;
-  SolveImpl(board, words, tracer);
+                             std::vector<std::string_view> &found_words) {
+  NullTracer no_tracing;
+  SolveImpl(board, found_words, no_tracing);
 }
 
 void BoggleSolver::SolveTraced(const std::array<char, BOARD_SIZE> &board,
-                               std::vector<std::string_view> &words,
+                               std::vector<std::string_view> &found_words,
                                SolveTrace &trace) {
-  SolveImpl(board, words, trace);
+  SolveImpl(board, found_words, trace);
 }
 
 namespace {
+// std::countr_zero of an empty 32-bit mask. Tables indexed by a cell found
+// with countr_zero have one extra zero entry here, so an unused slot reads a
+// harmless 0 instead of needing a branch.
+constexpr uint32_t COUNTR_ZERO_OF_EMPTY_MASK = 32;
+constexpr size_t PADDED_CELL_TABLE_SIZE = COUNTR_ZERO_OF_EMPTY_MASK + 1;
+
+// Number of (start cell, adjacent cell) pairs on a 4x4 board: the most
+// 2-cell paths that seeding can write.
+constexpr size_t BOARD_DIRECTED_EDGE_COUNT = 84;
+
 // Precomputed 16-bit neighbour masks without the upper neighbor-count bits.
 constexpr std::array<uint32_t, BOARD_SIZE> NEIGHBOUR_MASKS = [] {
-  std::array<uint32_t, BOARD_SIZE> masks{};
+  std::array<uint32_t, BOARD_SIZE> neighbour_mask_by_cell{};
   for (uint32_t cell = 0; cell < BOARD_SIZE; ++cell) {
-    masks[cell] = BoggleSolver::ADJACENT_CELLS[cell] & INDEX_MASK;
+    neighbour_mask_by_cell[cell] = BoggleSolver::ADJACENT_CELLS[cell] & INDEX_MASK;
   }
-  return masks;
+  return neighbour_mask_by_cell;
 }();
 
-// Precomputed upper 32 bits of a PackedPath for adding `cell`:
-//   bits 32..47 = neighbour mask, bits 48..63 = (1U << cell).
-// Entry 32 is zero so std::countr_zero(0) == 32 indexes it safely.
-constexpr std::array<uint64_t, 33> CELL_PACKED = [] {
-  std::array<uint64_t, 33> tbl{};
-  for (uint32_t cell = 0; cell < BOARD_SIZE; ++cell) {
-    tbl[cell] = (uint64_t{NEIGHBOUR_MASKS[cell]} << 32) |
-                (uint64_t{1U << cell} << 48);
-  }
-  return tbl;
-}();
+// Precomputed upper 32 bits of a PackedPath whose last cell is `cell`:
+//   bits 32..47 = neighbour mask of cell, bits 48..63 = (1U << cell).
+// OR-ing an entry into a path moves the path onto that cell. Entry 32 is zero
+// so std::countr_zero(0) == 32 indexes it safely.
+constexpr std::array<uint64_t, PADDED_CELL_TABLE_SIZE> PATH_UPPER_BITS_FOR_CELL =
+    [] {
+      std::array<uint64_t, PADDED_CELL_TABLE_SIZE> upper_bits_by_cell{};
+      for (uint32_t cell = 0; cell < BOARD_SIZE; ++cell) {
+        upper_bits_by_cell[cell] = (uint64_t{NEIGHBOUR_MASKS[cell]} << 32) |
+                                   (uint64_t{1U << cell} << 48);
+      }
+      return upper_bits_by_cell;
+    }();
+
+// Unpacks a CompactTrie word span: (offset into the word text << 8) | length
+std::string_view WordFromSpan(const char *word_text, uint32_t packed_word_span) {
+  const uint32_t word_offset = packed_word_span >> 8;
+  const uint32_t word_length = packed_word_span & 0xFFU;
+  return std::string_view(word_text + word_offset, word_length);
+}
 
 // Pure random-access iterator that decodes packed word spans on dereference,
 // letting std::vector<std::string_view>::assign size the buffer once and write
@@ -108,90 +130,95 @@ struct WordViewIterator {
   using pointer = const std::string_view *;
   using reference = std::string_view;
 
-  const uint32_t *nodes_ptr;
-  const uint32_t *spans;
-  const char *text;
+  // Position in the list of trie nodes whose words are being emitted
+  const uint32_t *current_word_node;
+  const uint32_t *word_spans; // CompactTrie::GetWordSpansData()
+  const char *word_text;      // CompactTrie::GetWordTextData()
 
   std::string_view operator*() const {
-    const uint32_t span = spans[*nodes_ptr];
-    return std::string_view(text + (span >> 8), span & 0xFFU);
+    return WordFromSpan(word_text, word_spans[*current_word_node]);
   }
-  std::string_view operator[](difference_type n) const {
-    const uint32_t span = spans[nodes_ptr[n]];
-    return std::string_view(text + (span >> 8), span & 0xFFU);
+  std::string_view operator[](difference_type offset) const {
+    return WordFromSpan(word_text, word_spans[current_word_node[offset]]);
   }
   WordViewIterator &operator++() {
-    ++nodes_ptr;
+    ++current_word_node;
     return *this;
   }
   WordViewIterator operator++(int) {
-    auto copy = *this;
-    ++nodes_ptr;
-    return copy;
+    auto position_before_increment = *this;
+    ++current_word_node;
+    return position_before_increment;
   }
   WordViewIterator &operator--() {
-    --nodes_ptr;
+    --current_word_node;
     return *this;
   }
-  WordViewIterator &operator+=(difference_type n) {
-    nodes_ptr += n;
+  WordViewIterator &operator+=(difference_type offset) {
+    current_word_node += offset;
     return *this;
   }
-  WordViewIterator operator+(difference_type n) const {
-    return {nodes_ptr + n, spans, text};
+  WordViewIterator operator+(difference_type offset) const {
+    return {current_word_node + offset, word_spans, word_text};
   }
   difference_type operator-(const WordViewIterator &other) const {
-    return nodes_ptr - other.nodes_ptr;
+    return current_word_node - other.current_word_node;
   }
   bool operator==(const WordViewIterator &other) const {
-    return nodes_ptr == other.nodes_ptr;
+    return current_word_node == other.current_word_node;
   }
   bool operator!=(const WordViewIterator &other) const {
-    return nodes_ptr != other.nodes_ptr;
+    return current_word_node != other.current_word_node;
   }
   bool operator<(const WordViewIterator &other) const {
-    return nodes_ptr < other.nodes_ptr;
+    return current_word_node < other.current_word_node;
   }
 };
 
 #if defined(__SSSE3__)
-constexpr bool SIMD_FILTER = true;
+constexpr bool SIMD_LETTER_FILTER_ENABLED = true;
 #else
-constexpr bool SIMD_FILTER = false;
+constexpr bool SIMD_LETTER_FILTER_ENABLED = false;
 #endif
 
 // Describes the solver's reusable buffers to a SolveTrace
-template <typename Paths, typename Active, typename Nodes, typename Bits>
-SolveTrace::SolverBuffers TraceBuffers(const Paths &level, const Paths &next,
-                                       const Active &active,
-                                       const Nodes &found_nodes,
-                                       const Bits &found_bits) {
-  auto buffer = [](const auto &vec) {
-    return SolveTrace::Buffer{vec.data(), vec.size() * sizeof(vec[0])};
+template <typename PathBuffer, typename ActiveBuffer, typename NodeBuffer,
+          typename BitBuffer>
+SolveTrace::SolverBuffers
+DescribeBuffersForTrace(const PathBuffer &current_level_paths,
+                        const PathBuffer &next_level_paths,
+                        const ActiveBuffer &paths_to_extend,
+                        const NodeBuffer &word_hit_nodes,
+                        const BitBuffer &found_word_bits) {
+  auto describe = [](const auto &buffer) {
+    return SolveTrace::Buffer{buffer.data(), buffer.size() * sizeof(buffer[0])};
   };
-  return {buffer(level), buffer(next), buffer(active), buffer(found_nodes),
-          buffer(found_bits)};
+  return {describe(current_level_paths), describe(next_level_paths),
+          describe(paths_to_extend), describe(word_hit_nodes),
+          describe(found_word_bits)};
 }
 } // namespace
 
-template <typename Word, typename Tracer>
+template <typename WordType, typename Tracer>
 void BoggleSolver::SolveImpl(const std::array<char, BOARD_SIZE> &board,
-                             std::vector<Word> &found_words,
+                             std::vector<WordType> &found_words,
                              [[maybe_unused]] Tracer &tracer) {
-  static_assert(!Tracer::kEnabled || std::is_same_v<Word, std::string_view>,
+  static_assert(!Tracer::kEnabled || std::is_same_v<WordType, std::string_view>,
                 "Only the string_view search records the emit stage");
   found_words.clear();
   if (!trie_) [[unlikely]] {
     return;
   }
   const CompactTrie &trie = *trie_;
-  const CompactTrie::Node *__restrict nodes = trie.GetNodesData();
+  const CompactTrie::Node *__restrict trie_nodes = trie.GetNodesData();
 
-  // For each cell, the letters alphabetically before its letter. Counting the
-  // children among them gives the cell's child in a node. Entry 32 is zero so
-  // std::countr_zero(0) == 32 can index it safely when a slot is unused.
-  alignas(32) uint32_t lower_letters[33];
-  alignas(16) uint8_t clamped_letters[BOARD_SIZE];
+  // For each cell, a bitmask of the letters alphabetically before its letter.
+  // Counting a node's children among them gives the cell's child in that node.
+  // Entry 32 is zero so std::countr_zero(0) == 32 can index it safely when a
+  // slot is unused.
+  alignas(32) uint32_t letters_before_cell_letter[PADDED_CELL_TABLE_SIZE];
+  // For each cell, its letter as 0..25, or INVALID_LETTER for a non-letter
+  alignas(16) uint8_t letter_index_by_cell[BOARD_SIZE];
 
 #if defined(__SSSE3__)
   static_assert(BOARD_SIZE == 16, "SIMD letter filtering requires 16 cells");
@@ -201,278 +228,344 @@ void BoggleSolver::SolveImpl(const std::array<char, BOARD_SIZE> &board,
   // valid letters in 0..25 after subtracting 'A'. Unsigned saturating add with
   // (128 - 26) sets bit 7 (0x80) if and only if a byte is >= 26, which causes
   // _mm_shuffle_epi8 to zero the bit selector for any non-letter cell.
-  const __m128i raw_board =
+  const __m128i board_bytes =
       _mm_loadu_si128(reinterpret_cast<const __m128i *>(board.data()));
-  const __m128i letters_vec = _mm_sub_epi8(
-      _mm_and_si128(raw_board, _mm_set1_epi8(static_cast<char>(~0x20))),
+  const __m128i cell_letter_indices = _mm_sub_epi8(
+      _mm_and_si128(board_bytes, _mm_set1_epi8(static_cast<char>(~0x20))),
       _mm_set1_epi8('A'));
-  const __m128i invalid_msb =
-      _mm_adds_epu8(letters_vec, _mm_set1_epi8(static_cast<char>(128 - 26)));
-  const __m128i byte_selectors =
-      _mm_and_si128(_mm_srli_epi16(letters_vec, 3), _mm_set1_epi8(3));
-  const __m128i bit_lut =
+  const __m128i high_bit_set_if_not_letter = _mm_adds_epu8(
+      cell_letter_indices, _mm_set1_epi8(static_cast<char>(128 - 26)));
+  // Which byte (0..3) of a 32-bit node mask holds each cell's letter bit
+  const __m128i mask_byte_for_cell =
+      _mm_and_si128(_mm_srli_epi16(cell_letter_indices, 3), _mm_set1_epi8(3));
+  // Lookup table turning a bit position 0..7 into that single bit
+  const __m128i single_bit_for_position =
       _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
-  const __m128i bit_indices =
-      _mm_or_si128(_mm_and_si128(letters_vec, _mm_set1_epi8(7)),
-                   _mm_and_si128(invalid_msb, _mm_set1_epi8(-128)));
-  const __m128i bit_selectors = _mm_shuffle_epi8(bit_lut, bit_indices);
-  const __m128i bias_7f = _mm_set1_epi8(127);
+  const __m128i bit_position_in_mask_byte = _mm_or_si128(
+      _mm_and_si128(cell_letter_indices, _mm_set1_epi8(7)),
+      _mm_and_si128(high_bit_set_if_not_letter, _mm_set1_epi8(-128)));
+  // For each cell, the bit of its letter within its mask byte (0 if invalid)
+  const __m128i cell_letter_bit_in_mask_byte =
+      _mm_shuffle_epi8(single_bit_for_position, bit_position_in_mask_byte);
+  const __m128i nonzero_to_high_bit_bias = _mm_set1_epi8(127);
 
   // Clamp any non-letter byte (>= 26) to INVALID_LETTER (26) for the 2-letter
   // lookup table and lower-letter masks.
-  const __m128i clamped = _mm_min_epu8(
-      letters_vec,
+  const __m128i clamped_letter_indices = _mm_min_epu8(
+      cell_letter_indices,
       _mm_set1_epi8(static_cast<char>(CompactTrie::INVALID_LETTER)));
-  _mm_store_si128(reinterpret_cast<__m128i *>(clamped_letters), clamped);
+  _mm_store_si128(reinterpret_cast<__m128i *>(letter_index_by_cell),
+                  clamped_letter_indices);
   for (uint32_t cell = 0; cell < BOARD_SIZE; ++cell) {
-    lower_letters[cell] = (1U << clamped_letters[cell]) - 1U;
+    letters_before_cell_letter[cell] = (1U << letter_index_by_cell[cell]) - 1U;
   }
-  lower_letters[32] = 0;
+  letters_before_cell_letter[COUNTR_ZERO_OF_EMPTY_MASK] = 0;
 
   // Project all outgoing trie letters onto the board's 16 cells at once.
-  // Each byte of matching_bits is either 0 or a single power-of-two bit
+  // Each byte of cell_has_child_bit is either 0 or a single power-of-two bit
   // (1..128); adding 127 sets bit 7 iff that byte is non-zero, so movemask
   // directly yields the positive 16-bit cell mask without cmpeq or invert.
-  auto matching_cells = [&](uint32_t raw_mask) -> uint32_t {
-    const __m128i mask_bytes = _mm_set1_epi32(static_cast<int32_t>(raw_mask));
-    const __m128i matching_bits = _mm_and_si128(
-        _mm_shuffle_epi8(mask_bytes, byte_selectors), bit_selectors);
-    return static_cast<uint32_t>(
-        _mm_movemask_epi8(_mm_add_epi8(matching_bits, bias_7f)));
+  auto cells_whose_letter_has_child = [&](uint32_t trie_node_mask) -> uint32_t {
+    const __m128i node_mask_in_every_lane =
+        _mm_set1_epi32(static_cast<int32_t>(trie_node_mask));
+    const __m128i cell_has_child_bit = _mm_and_si128(
+        _mm_shuffle_epi8(node_mask_in_every_lane, mask_byte_for_cell),
+        cell_letter_bit_in_mask_byte);
+    return static_cast<uint32_t>(_mm_movemask_epi8(
+        _mm_add_epi8(cell_has_child_bit, nonzero_to_high_bit_bias)));
   };
 #else
-  std::array<uint16_t, Dictionary::ALPHABET_SIZE> letter_cells{};
-  uint32_t board_letter_mask = 0;
+  // For each letter, a bitmask of the cells showing it
+  std::array<uint16_t, Dictionary::ALPHABET_SIZE> cells_by_letter{};
+  // Bitmask of the letters that appear anywhere on the board
+  uint32_t letters_on_board = 0;
   for (uint32_t cell = 0; cell < BOARD_SIZE; ++cell) {
-    const uint32_t letter =
+    const uint32_t letter_index =
         (static_cast<unsigned char>(board[cell]) & ~0x20U) - 'A';
-      if (letter < Dictionary::ALPHABET_SIZE) {
-        clamped_letters[cell] = static_cast<uint8_t>(letter);
-        lower_letters[cell] = (1U << letter) - 1U;
-        letter_cells[letter] |= static_cast<uint16_t>(1U << cell);
-        board_letter_mask |= (1U << letter);
-      } else {
-        clamped_letters[cell] =
-            static_cast<uint8_t>(CompactTrie::INVALID_LETTER);
-        lower_letters[cell] = 0;
-      }
+    if (letter_index < Dictionary::ALPHABET_SIZE) {
+      letter_index_by_cell[cell] = static_cast<uint8_t>(letter_index);
+      letters_before_cell_letter[cell] = (1U << letter_index) - 1U;
+      cells_by_letter[letter_index] |= static_cast<uint16_t>(1U << cell);
+      letters_on_board |= (1U << letter_index);
+    } else {
+      letter_index_by_cell[cell] =
+          static_cast<uint8_t>(CompactTrie::INVALID_LETTER);
+      letters_before_cell_letter[cell] = 0;
     }
-  lower_letters[32] = 0;
+  }
+  letters_before_cell_letter[COUNTR_ZERO_OF_EMPTY_MASK] = 0;
 
-  auto matching_cells = [&](uint32_t raw_mask) -> uint32_t {
-    uint32_t cells = 0;
-    for (uint32_t present = raw_mask & board_letter_mask; present != 0;
-         present &= present - 1) {
-      cells |= letter_cells[static_cast<uint32_t>(std::countr_zero(present))];
+  auto cells_whose_letter_has_child = [&](uint32_t trie_node_mask) -> uint32_t {
+    uint32_t matching_cells = 0;
+    for (uint32_t letters_to_check = trie_node_mask & letters_on_board;
+         letters_to_check != 0; letters_to_check &= letters_to_check - 1) {
+      matching_cells |= cells_by_letter[static_cast<uint32_t>(
+          std::countr_zero(letters_to_check))];
     }
-    return cells;
+    return matching_cells;
   };
 #endif
 
   if constexpr (Tracer::kEnabled) {
     tracer.BeginSolve(board, trie,
-                      {clamped_letters, lower_letters, NEIGHBOUR_MASKS.data(),
-                       CELL_PACKED.data(), SIMD_FILTER},
-                      TraceBuffers(level_, next_level_, active_,
-                                   found_word_nodes_, found_word_bits_));
+                      {letter_index_by_cell, letters_before_cell_letter,
+                       NEIGHBOUR_MASKS.data(), PATH_UPPER_BITS_FOR_CELL.data(),
+                       SIMD_LETTER_FILTER_ENABLED},
+                      DescribeBuffersForTrace(
+                          current_level_paths_, next_level_paths_,
+                          paths_to_extend_, found_word_nodes_,
+                          found_word_bits_));
   }
 
-    // Seed the BFS queue directly at depth 2 using the precomputed 1,728-byte
-    // 2-letter lookup table, bypassing Level 0 and Level 1 completely (no
-    // depth-1 SIMD filtering, no Level-1 queue writes/reads, and zero keep>=3
-    // branches). Fall back to depth 1 only if a custom trie marks 1-cell words.
-    if (level_.size() < 85) [[unlikely]] {
-      level_.resize(256);
+  // Seed the BFS queue directly at depth 2 using the precomputed 1,728-byte
+  // 2-letter lookup table, bypassing Level 0 and Level 1 completely (no
+  // depth-1 SIMD filtering, no Level-1 queue writes/reads, and zero keep>=3
+  // branches). Fall back to depth 1 only if a custom trie marks 1-cell words.
+  // Seeding writes one slot past the last kept path, hence the + 1.
+  if (current_level_paths_.size() < BOARD_DIRECTED_EDGE_COUNT + 1)
+      [[unlikely]] {
+    current_level_paths_.resize(256);
+  }
+  size_t current_level_path_count = 0;
+  if (!trie.HasDepth1Words()) [[likely]] {
+    PackedPath *__restrict path_write_cursor = current_level_paths_.data();
+    const auto *__restrict depth2_node_table = trie.GetPairNodeTable();
+    for (uint32_t first_cell = 0; first_cell < BOARD_SIZE; ++first_cell) {
+      const uint16_t *__restrict depth2_nodes_after_first_letter =
+          depth2_node_table[letter_index_by_cell[first_cell]].data();
+      uint32_t unvisited_neighbours = NEIGHBOUR_MASKS[first_cell];
+      const uint64_t first_cell_visited_bit = uint64_t{1U << first_cell} << 48;
+      do {
+        const auto second_cell =
+            static_cast<uint32_t>(std::countr_zero(unvisited_neighbours));
+        unvisited_neighbours &= unvisited_neighbours - 1;
+        const uint32_t depth2_node =
+            depth2_nodes_after_first_letter[letter_index_by_cell[second_cell]];
+        // Written unconditionally; the cursor only advances (keeping the
+        // path) when the two letters can lead to a word.
+        *path_write_cursor = uint64_t{depth2_node} | first_cell_visited_bit |
+                             PATH_UPPER_BITS_FOR_CELL[second_cell];
+        if constexpr (Tracer::kEnabled) {
+          tracer.SeedEdge(
+              first_cell, second_cell,
+              &depth2_nodes_after_first_letter[letter_index_by_cell[second_cell]],
+              path_write_cursor);
+        }
+        path_write_cursor += (depth2_node != 0);
+      } while (unvisited_neighbours != 0);
     }
-    size_t level_size = 0;
-      if (!trie.HasDepth1Words()) [[likely]] {
-        PackedPath *__restrict lvl_ptr = level_.data();
-        const auto *__restrict pair_tbl = trie.GetPairNodeTable();
-        for (uint32_t c0 = 0; c0 < BOARD_SIZE; ++c0) {
-          const uint16_t *__restrict row = pair_tbl[clamped_letters[c0]].data();
-          uint32_t nbrs = NEIGHBOUR_MASKS[c0];
-          const uint64_t v0_hi = uint64_t{1U << c0} << 48;
-          do {
-            const auto c1 = static_cast<uint32_t>(std::countr_zero(nbrs));
-            nbrs &= nbrs - 1;
-            const uint32_t n2 = row[clamped_letters[c1]];
-            *lvl_ptr = uint64_t{n2} | v0_hi | CELL_PACKED[c1];
-            if constexpr (Tracer::kEnabled) {
-              tracer.SeedEdge(c0, c1, &row[clamped_letters[c1]], lvl_ptr);
-            }
-            lvl_ptr += (n2 != 0);
-          } while (nbrs != 0);
-        }
-        level_size = static_cast<size_t>(lvl_ptr - level_.data());
-      } else {
-        // Only reached with a custom trie; this seeding is not traced
+    current_level_path_count =
+        static_cast<size_t>(path_write_cursor - current_level_paths_.data());
+  } else {
+    // Only reached with a custom trie; this seeding is not traced
 
-        const uint32_t root_mask = nodes[CompactTrie::GetRootIndex()].mask;
-        const uint32_t root_first_child =
-            nodes[CompactTrie::GetRootIndex()].first_child;
-        PackedPath *__restrict lvl_ptr = level_.data();
-        for (uint32_t starts = matching_cells(root_mask); starts != 0;
-             starts &= starts - 1) {
-          const auto cell = static_cast<uint32_t>(std::countr_zero(starts));
-          const uint32_t child =
-              root_first_child + std::popcount(root_mask & lower_letters[cell]);
-          lvl_ptr[level_size++] = uint64_t{child} | CELL_PACKED[cell];
-        }
+    const uint32_t root_mask = trie_nodes[CompactTrie::GetRootIndex()].mask;
+    const uint32_t root_first_child =
+        trie_nodes[CompactTrie::GetRootIndex()].first_child;
+    PackedPath *__restrict paths = current_level_paths_.data();
+    for (uint32_t start_cells = cells_whose_letter_has_child(root_mask);
+         start_cells != 0; start_cells &= start_cells - 1) {
+      const auto start_cell =
+          static_cast<uint32_t>(std::countr_zero(start_cells));
+      const uint32_t depth1_node =
+          root_first_child +
+          std::popcount(root_mask & letters_before_cell_letter[start_cell]);
+      paths[current_level_path_count++] =
+          uint64_t{depth1_node} | PATH_UPPER_BITS_FOR_CELL[start_cell];
+    }
+  }
+
+  // Trie nodes of every word-ending path seen, duplicates included
+  uint32_t *__restrict word_hit_write_cursor = found_word_nodes_.data();
+
+  while (current_level_path_count > 0) {
+    if (next_level_paths_.size() <
+        current_level_path_count * NEIGHBOUR_CELLS + 2) [[unlikely]] {
+      next_level_paths_.resize(current_level_path_count * NEIGHBOUR_CELLS + 2);
+    }
+    if (paths_to_extend_.size() <= current_level_path_count) [[unlikely]] {
+      paths_to_extend_.resize(current_level_path_count + 1);
+    }
+    const auto word_hits_so_far = static_cast<size_t>(
+        word_hit_write_cursor - found_word_nodes_.data());
+    if (word_hits_so_far + current_level_path_count >=
+        found_word_nodes_.size()) [[unlikely]] {
+      found_word_nodes_.resize(
+          std::max(found_word_nodes_.size() * 2,
+                   word_hits_so_far + current_level_path_count + 1));
+      word_hit_write_cursor = found_word_nodes_.data() + word_hits_so_far;
+    }
+    if constexpr (Tracer::kEnabled) {
+      tracer.BeginLevel(current_level_path_count,
+                        DescribeBuffersForTrace(
+                            current_level_paths_, next_level_paths_,
+                            paths_to_extend_, found_word_nodes_,
+                            found_word_bits_));
+    }
+
+    // Phase A (Filter): load each trie node once, record candidate word
+    // hits branchlessly without touching found_word_bits_ (deferred
+    // deduplication), compute matching unused neighbours, and drop dead
+    // ends (~54% of paths) before any tzcnt, popcnt, or child PathState
+    // packing runs.
+    const PackedPath *__restrict path_read_cursor = current_level_paths_.data();
+    const PackedPath *const current_level_end =
+        path_read_cursor + current_level_path_count;
+    ActiveState *__restrict extendable_write_cursor = paths_to_extend_.data();
+
+    for (; path_read_cursor != current_level_end; ++path_read_cursor) {
+      const PackedPath packed_path = *path_read_cursor;
+      const uint32_t trie_node_index = static_cast<uint32_t>(packed_path);
+      const uint32_t last_cell_neighbours =
+          static_cast<uint32_t>((packed_path >> 32) & INDEX_MASK);
+      const uint32_t visited_cells = static_cast<uint32_t>(packed_path >> 48);
+
+      const CompactTrie::Node trie_node = trie_nodes[trie_node_index];
+      const uint32_t trie_node_mask = trie_node.mask;
+      // 1 if the node ends a word (CompactTrie::END_OF_WORD_BIT is bit 31)
+      const uint32_t node_is_word = trie_node_mask >> 31;
+
+      // Record any word hit unconditionally; duplicates are filtered
+      // after BFS so the inner loop never touches the 53 KB
+      // found_word_bits_ array.
+      *word_hit_write_cursor = trie_node_index;
+      word_hit_write_cursor += node_is_word;
+
+      const uint32_t cells_to_extend_into =
+          last_cell_neighbours & ~visited_cells &
+          cells_whose_letter_has_child(trie_node_mask);
+      *extendable_write_cursor = {trie_node_mask, trie_node.first_child,
+                                  visited_cells, cells_to_extend_into};
+      if constexpr (Tracer::kEnabled) {
+        tracer.FilterPath(path_read_cursor, &trie_nodes[trie_node_index],
+                          word_hit_write_cursor - node_is_word,
+                          extendable_write_cursor,
+                          cells_whose_letter_has_child(trie_node_mask));
       }
+      extendable_write_cursor += (cells_to_extend_into != 0);
+    }
 
-      uint32_t *__restrict found_ptr = found_word_nodes_.data();
+    // Phase B (Expand): multi-pass branchless 2-slot compaction over
+    // surviving active paths. Every active entry has cells_to_extend_into
+    // != 0, emits 1 or 2 packed 64-bit PathStates, and compacts entries with
+    // remaining bits in place. This eliminates all data-dependent branch
+    // mispredictions across levels.
+    PackedPath *__restrict next_level_write_cursor = next_level_paths_.data();
+    ActiveState *__restrict extendable_begin = paths_to_extend_.data();
+    ActiveState *extendable_end = extendable_write_cursor;
 
-      while (level_size > 0) {
-          if (next_level_.size() < level_size * NEIGHBOUR_CELLS + 2)
-              [[unlikely]] {
-            next_level_.resize(level_size * NEIGHBOUR_CELLS + 2);
-          }
-          if (active_.size() <= level_size) [[unlikely]] {
-            active_.resize(level_size + 1);
-          }
-          const auto found_so_far =
-              static_cast<size_t>(found_ptr - found_word_nodes_.data());
-          if (found_so_far + level_size >= found_word_nodes_.size())
-              [[unlikely]] {
-            found_word_nodes_.resize(std::max(found_word_nodes_.size() * 2,
-                                              found_so_far + level_size + 1));
-            found_ptr = found_word_nodes_.data() + found_so_far;
-          }
-          if constexpr (Tracer::kEnabled) {
-            tracer.BeginLevel(level_size,
-                              TraceBuffers(level_, next_level_, active_,
-                                           found_word_nodes_,
-                                           found_word_bits_));
-          }
+    while (extendable_end != extendable_begin) {
+      if constexpr (Tracer::kEnabled) {
+        tracer.BeginExpandPass(
+            static_cast<size_t>(extendable_end - extendable_begin));
+      }
+      ActiveState *__restrict still_extendable_write_cursor = extendable_begin;
+      for (const ActiveState *__restrict entry_cursor = extendable_begin;
+           entry_cursor != extendable_end; ++entry_cursor) {
+        const ActiveState entry = *entry_cursor;
 
-          // Phase A (Filter): load each trie node once, record candidate word
-          // hits branchlessly without touching found_word_bits_ (deferred
-          // deduplication), compute matching unused neighbours, and drop dead
-          // ends (~54% of paths) before any tzcnt, popcnt, or child PathState
-          // packing runs.
-          const PackedPath *__restrict path_ptr = level_.data();
-          const PackedPath *const paths_end = path_ptr + level_size;
-          ActiveState *__restrict act_ptr = active_.data();
+        // Always take the lowest remaining cell, and the next one if any.
+        // When only one is left, the second write lands in a spare slot
+        // that the cursor does not keep.
+        const auto first_new_cell =
+            static_cast<uint32_t>(std::countr_zero(entry.cells_to_extend_into));
+        const uint32_t cells_after_first =
+            entry.cells_to_extend_into & (entry.cells_to_extend_into - 1);
+        const uint32_t first_new_child =
+            entry.first_child_index +
+            std::popcount(entry.trie_node_mask &
+                          letters_before_cell_letter[first_new_cell]);
 
-          for (; path_ptr != paths_end; ++path_ptr) {
-            const PackedPath path = *path_ptr;
-            const uint32_t node = static_cast<uint32_t>(path);
-            const uint32_t neighbours =
-                static_cast<uint32_t>((path >> 32) & INDEX_MASK);
-            const uint32_t visited = static_cast<uint32_t>(path >> 48);
+        const auto second_new_cell =
+            static_cast<uint32_t>(std::countr_zero(cells_after_first));
+        const uint32_t cells_left_for_next_pass =
+            cells_after_first & (cells_after_first - 1);
+        const uint32_t second_new_child =
+            entry.first_child_index +
+            std::popcount(entry.trie_node_mask &
+                          letters_before_cell_letter[second_new_cell]);
 
-            const CompactTrie::Node nd = nodes[node];
-            const uint32_t mask = nd.mask;
+        const uint64_t visited_cells_upper_bits =
+            uint64_t{entry.visited_cells} << 48;
+        next_level_write_cursor[0] = uint64_t{first_new_child} |
+                                     visited_cells_upper_bits |
+                                     PATH_UPPER_BITS_FOR_CELL[first_new_cell];
+        next_level_write_cursor[1] = uint64_t{second_new_child} |
+                                     visited_cells_upper_bits |
+                                     PATH_UPPER_BITS_FOR_CELL[second_new_cell];
+        const uint32_t has_second_cell = cells_after_first != 0;
+        next_level_write_cursor += 1 + has_second_cell;
 
-            // Record any word hit unconditionally; duplicates are filtered
-            // after BFS so the inner loop never touches the 53 KB
-            // found_word_bits_ array.
-            *found_ptr = node;
-            found_ptr += (mask >> 31);
+        *still_extendable_write_cursor = {
+            entry.trie_node_mask, entry.first_child_index, entry.visited_cells,
+            cells_left_for_next_pass};
+        if constexpr (Tracer::kEnabled) {
+          tracer.ExpandEntry(entry_cursor, &entry,
+                             next_level_write_cursor - 1 - has_second_cell,
+                             still_extendable_write_cursor);
+        }
+        still_extendable_write_cursor += (cells_left_for_next_pass != 0);
+      }
+      extendable_end = still_extendable_write_cursor;
+    }
 
-            const uint32_t keep = neighbours & ~visited & matching_cells(mask);
-            *act_ptr = {mask, nd.first_child, visited, keep};
-            if constexpr (Tracer::kEnabled) {
-              tracer.FilterPath(path_ptr, &nodes[node], found_ptr - (mask >> 31),
-                                act_ptr, matching_cells(mask));
-            }
-            act_ptr += (keep != 0);
-          }
+    current_level_path_count = static_cast<size_t>(next_level_write_cursor -
+                                                   next_level_paths_.data());
+    std::swap(current_level_paths_, next_level_paths_);
+  }
 
-          // Phase B (Expand): multi-pass branchless 2-slot compaction over
-          // surviving active paths. Every active entry has keep != 0, emits 1
-          // or 2 packed 64-bit PathStates, and compacts entries with remaining
-          // bits in place. This eliminates all data-dependent branch
-          // mispredictions across levels.
-          PackedPath *__restrict next_ptr = next_level_.data();
-          ActiveState *__restrict act_base = active_.data();
+  // Deduplicate the candidate word hits after the search, preserving
+  // first-seen order, then emit word text and clear only the touched
+  // 64-bit bitset blocks.
+  uint32_t *__restrict word_hit_nodes = found_word_nodes_.data();
+  const auto word_hit_count =
+      static_cast<size_t>(word_hit_write_cursor - word_hit_nodes);
+  if (word_hit_count == 0) [[unlikely]] {
+    return;
+  }
 
-            while (act_ptr != act_base) {
-              if constexpr (Tracer::kEnabled) {
-                tracer.BeginExpandPass(
-                    static_cast<size_t>(act_ptr - act_base));
-              }
-              ActiveState *__restrict write_act = act_base;
-              for (const ActiveState *__restrict it = act_base; it != act_ptr;
-                   ++it) {
-                const ActiveState st = *it;
-                const auto c0 =
-                    static_cast<uint32_t>(std::countr_zero(st.keep));
-                const uint32_t k1 = st.keep & (st.keep - 1);
-                const uint32_t ch0 =
-                    st.first_child + std::popcount(st.mask & lower_letters[c0]);
+  // Unique word nodes are compacted to the front of word_hit_nodes in place
+  uint64_t *__restrict found_word_bits = found_word_bits_.data();
+  size_t unique_word_count = 0;
+  for (size_t hit_index = 0; hit_index < word_hit_count; ++hit_index) {
+    const uint32_t word_node = word_hit_nodes[hit_index];
+    uint64_t &found_bits_block = found_word_bits[word_node >> 6];
+    const uint64_t word_node_bit = uint64_t{1} << (word_node & 63);
+    const uint64_t is_first_sighting = (found_bits_block & word_node_bit) == 0;
+    found_bits_block |= word_node_bit;
+    word_hit_nodes[unique_word_count] = word_node;
+    if constexpr (Tracer::kEnabled) {
+      tracer.DedupCandidate(&word_hit_nodes[hit_index], &found_bits_block,
+                            &word_hit_nodes[unique_word_count],
+                            is_first_sighting != 0);
+    }
+    unique_word_count += is_first_sighting;
+  }
 
-                const auto c1 = static_cast<uint32_t>(std::countr_zero(k1));
-                const uint32_t k2 = k1 & (k1 - 1);
-                const uint32_t ch1 =
-                    st.first_child + std::popcount(st.mask & lower_letters[c1]);
+  const uint32_t *__restrict word_spans = trie.GetWordSpansData();
+  const char *__restrict word_text = trie.GetWordTextData();
 
-                const uint64_t v_hi = uint64_t{st.visited} << 48;
-                next_ptr[0] = uint64_t{ch0} | v_hi | CELL_PACKED[c0];
-                next_ptr[1] = uint64_t{ch1} | v_hi | CELL_PACKED[c1];
-                next_ptr += 1 + (k1 != 0);
-
-                *write_act = {st.mask, st.first_child, st.visited, k2};
-                if constexpr (Tracer::kEnabled) {
-                  tracer.ExpandEntry(it, &st, next_ptr - 1 - (k1 != 0),
-                                     write_act);
-                }
-                write_act += (k2 != 0);
-              }
-              act_ptr = write_act;
-            }
-
-            level_size = static_cast<size_t>(next_ptr - next_level_.data());
-            std::swap(level_, next_level_);
-          }
-
-          // Deduplicate the candidate word hits after the search, preserving
-          // first-seen order, then emit word text and clear only the touched
-          // 64-bit bitset blocks.
-          uint32_t *__restrict found_nodes = found_word_nodes_.data();
-          const auto cand_count = static_cast<size_t>(found_ptr - found_nodes);
-          if (cand_count == 0) [[unlikely]] {
-            return;
-          }
-
-          uint64_t *__restrict found_bits = found_word_bits_.data();
-            size_t unique_count = 0;
-            for (size_t i = 0; i < cand_count; ++i) {
-              const uint32_t node = found_nodes[i];
-              uint64_t &bits = found_bits[node >> 6];
-              const uint64_t node_bit = uint64_t{1} << (node & 63);
-              const uint64_t is_new = (bits & node_bit) == 0;
-              bits |= node_bit;
-              found_nodes[unique_count] = node;
-              if constexpr (Tracer::kEnabled) {
-                tracer.DedupCandidate(&found_nodes[i], &bits,
-                                      &found_nodes[unique_count], is_new != 0);
-              }
-              unique_count += is_new;
-            }
-
-            const uint32_t *__restrict spans = trie.GetWordSpansData();
-            const char *__restrict text = trie.GetWordTextData();
-
-            if constexpr (std::is_same_v<Word, std::string_view>) {
-              found_words.assign(
-                  WordViewIterator{found_nodes, spans, text},
-                  WordViewIterator{found_nodes + unique_count, spans, text});
-              for (size_t i = 0; i < unique_count; ++i) {
-                found_bits[found_nodes[i] >> 6] = 0;
-              }
-              if constexpr (Tracer::kEnabled) {
-                tracer.EmitWords(found_nodes, unique_count, spans,
-                                 found_words.data());
-                tracer.ClearFoundBits(found_nodes, unique_count, found_bits);
-              }
-            } else {
-              found_words.reserve(unique_count);
-              for (size_t i = 0; i < unique_count; ++i) {
-                const uint32_t node = found_nodes[i];
-                const uint32_t span = spans[node];
-                found_words.emplace_back(text + (span >> 8), span & 0xFFU);
-                found_bits[node >> 6] = 0;
-              }
-            }
-          }
+  if constexpr (std::is_same_v<WordType, std::string_view>) {
+    found_words.assign(
+        WordViewIterator{word_hit_nodes, word_spans, word_text},
+        WordViewIterator{word_hit_nodes + unique_word_count, word_spans,
+                         word_text});
+    for (size_t unique_index = 0; unique_index < unique_word_count;
+         ++unique_index) {
+      found_word_bits[word_hit_nodes[unique_index] >> 6] = 0;
+    }
+    if constexpr (Tracer::kEnabled) {
+      tracer.EmitWords(word_hit_nodes, unique_word_count, word_spans,
+                       found_words.data());
+      tracer.ClearFoundBits(word_hit_nodes, unique_word_count, found_word_bits);
+    }
+  } else {
+    found_words.reserve(unique_word_count);
+    for (size_t unique_index = 0; unique_index < unique_word_count;
+         ++unique_index) {
+      const uint32_t word_node = word_hit_nodes[unique_index];
+      found_words.emplace_back(WordFromSpan(word_text, word_spans[word_node]));
+      found_word_bits[word_node >> 6] = 0;
+    }
+  }
+}
