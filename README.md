@@ -106,6 +106,7 @@ cmake --build build --target SolveBoggleBoardBaseline
 
 - [Boggle Solver, Line by Line](<docs/Boggle Solver, Line by Line.pdf>)
 - [Solving Boggle in 293 nanoseconds](<docs/Solving Boggle in 293 nanoseconds.pdf>)
+- [Boggle by the Book](<docs/Boggle by the Book.pdf>)
 
 ### Attempted Design Optimizations
 
