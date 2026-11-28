@@ -13,6 +13,7 @@ set(LIBRARY_PREFIX "Solver")
 # Build options
 option(BUILD_TESTS "Build unit tests" ON)
 option(BUILD_BENCHMARKS "Build benchmarks" ON)
+option(BUILD_VISUALISER "Build the ImGui solver visualiser" OFF)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
@@ -42,4 +43,8 @@ endif()
 if(BUILD_BENCHMARKS)
     include(Benchmarking)
     add_subdirectory(test/benchmark)
+endif()
+
+if(BUILD_VISUALISER)
+    add_subdirectory(tools/visualiser)
 endif()

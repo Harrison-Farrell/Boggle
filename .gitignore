@@ -45,3 +45,6 @@ build/
 
 # debug information files
 *.dwo
+
+# Dear ImGui window layout
+imgui.ini

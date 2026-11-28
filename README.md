@@ -102,6 +102,42 @@ cmake --build build --target SolveBoggleBoardBaseline
 ./build/bin/app/SolveBoggleBoardBaseline ./resources/basic_english_words_2000.txt
 ```
 
+### Solver visualiser
+
+The visualiser steps through one solve and shows what each step does to the board, the solver's buffers, and memory. It is a Dear ImGui app that CMake fetches with GLFW when you turn on `BUILD_VISUALISER`. The option is off by default.
+
+The trace comes from the benchmarked search code itself. `BoggleSolver::SolveTraced()` runs the same `SolveImpl` as `SolveInto()`, with recording hooks compiled in. `Solve()` and `SolveInto()` compile those hooks out, so their speed is unchanged. The `test_SolveTrace` tests check that a traced solve returns the same words as `SolveInto()`.
+
+| Panel | Shows |
+|:---|:---|
+| Board | The path being filtered or extended, its neighbours, the cells it can extend into, and the letters the trie node accepts |
+| Step | What the step does, the source-level operations it performs, every load and store with its cache-line set, and the 16 SSSE3 lanes of `matching_cells()` |
+| Queues | `level_`, `active_`, `next_level_`, and `found_word_nodes_` as they are at this step, including branchless stores to slots that are then reused |
+| Memory | Loads, stores, and cache hits for each buffer, and a map of its 64-byte lines coloured by the cache level that served them |
+| Cache model | Size, associativity, and latency of each simulated level, read from this machine where the OS reports them |
+| Timeline | Every phase of the solve (drag to scrub), and paths filtered, surviving, and ending a word at each level |
+
+The cache figures come from a model, not from hardware counters. Each recorded access goes through a least-recently-used L1, L2, and L3, after a few other boards have warmed them. The model has no prefetcher and charges every miss its full latency, so it shows where data lives rather than exact timings.
+
+Use a Release build: without SSSE3, the solver uses a scalar filter whose table reads are not traced. On Linux, GLFW also needs the X11 or Wayland development packages.
+
+```powershell
+# Windows
+cmake --preset windows-release -DBUILD_VISUALISER=ON
+cmake --build --preset windows-release-build --target BoggleVisualiser
+.\build\bin\visualiser\Release\BoggleVisualiser_Release.exe
+```
+
+```bash
+# Linux
+cmake --preset linux-release -DBUILD_VISUALISER=ON
+cmake --build --preset linux-release-build --target BoggleVisualiser
+./build/bin/visualiser/BoggleVisualiser_Release
+```
+
+The optional arguments are a dictionary file, a board seed, and a step to open at, for example `BoggleVisualiser_Release.exe resources/boggle_words_138735.txt 1 900`. Step with the arrow keys, jump between phases with Up and Down, go to the next word hit with W, and play or pause with Space.
+
+
 ## Documentation
 
 - [Boggle Solver, Line by Line](<docs/Boggle Solver, Line by Line.pdf>)
