@@ -41,5 +41,5 @@ endif()
 
 if(BUILD_BENCHMARKS)
     include(Benchmarking)
-    add_subdirectory(benchmark)
+    add_subdirectory(test/benchmark)
 endif()
